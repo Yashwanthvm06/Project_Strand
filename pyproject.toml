@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strand-dna"
+version = "1.0.0"
+description = "🧬 Strand DNA — AI Project Governance MCP Server. Maintains continuity, locks decisions, tracks progress, prevents drift."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Strand DNA"},
+]
+keywords = [
+    "mcp", "model-context-protocol", "ai-governance",
+    "project-continuity", "ai-tools", "llm", "drift-detection",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Software Development :: Quality Assurance",
+]
+
+dependencies = [
+    "mcp[cli]>=1.0.0",
+]
+
+[project.scripts]
+strand-dna = "strand.server:main"
+
+[project.urls]
+Homepage = "https://github.com/yashwanthvm06/strand-dna"
+Repository = "https://github.com/yashwanthvm06/strand-dna"
+Issues = "https://github.com/yashwanthvm06/strand-dna/issues"
+
+[tool.setuptools.packages.find]
+include = ["strand*"]

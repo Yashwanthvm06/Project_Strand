@@ -1,0 +1,162 @@
+"""
+🧬 Strand DNA — DNA Generator Module
+Creates and manages the Project DNA profile — the genetic blueprint
+that defines your project's identity, stack, and architecture.
+"""
+
+from datetime import datetime
+from typing import Optional
+
+from .store import StrandStore
+from .scanner import ProjectScanner
+
+
+class DNAGenerator:
+    """Generates, updates, and manages the project DNA profile."""
+
+    def __init__(self, store: StrandStore):
+        self.store = store
+        self.scanner = ProjectScanner(str(store.project_root))
+
+    def generate_dna(
+        self,
+        project_name: str = "",
+        problem: str = "",
+        solution: str = "",
+    ) -> dict:
+        """
+        Generate the initial project DNA by scanning the project directory.
+
+        Args:
+            project_name: Name of the project (auto-detected if empty)
+            problem: Problem statement
+            solution: Proposed solution approach
+        """
+        scan_result = self.scanner.scan()
+
+        dna = self.store.read_dna()
+        dna["project_name"] = (
+            project_name
+            or scan_result.get("_project_name_hint", "")
+            or self.store.project_root.name
+        )
+        dna["created_at"] = datetime.now().isoformat()
+        dna["last_updated"] = datetime.now().isoformat()
+        dna["problem_statement"] = problem
+        dna["proposed_solution"] = solution
+        dna["tech_stack"] = {
+            "languages": scan_result["languages"],
+            "frameworks": scan_result["frameworks"],
+            "databases": scan_result["databases"],
+            "tools": scan_result["tools"],
+            "package_managers": scan_result["package_managers"],
+            "dependencies": scan_result["dependencies"],
+        }
+        dna["architecture"] = {
+            "pattern": "",
+            "description": "",
+            "key_files": scan_result["key_files"],
+            "directory_structure": scan_result["directory_structure"],
+        }
+        dna["entry_points"] = scan_result.get("entry_points", [])
+
+        self.store.write_dna(dna)
+        return dna
+
+    def update_dna(self, updates: dict) -> dict:
+        """
+        Update specific fields in the DNA.
+
+        Args:
+            updates: Dictionary of updates (supports nested paths).
+        """
+        dna = self.store.read_dna()
+        self._deep_update(dna, updates)
+        self.store.write_dna(dna)
+        return dna
+
+    def get_dna(self) -> dict:
+        """Get the current project DNA."""
+        return self.store.read_dna()
+
+    def approve_dna(self) -> dict:
+        """Mark the DNA as approved by the user. This locks the baseline."""
+        dna = self.store.read_dna()
+        dna["approved_by_user"] = True
+        dna["approved_at"] = datetime.now().isoformat()
+        self.store.write_dna(dna)
+        return dna
+
+    def unapprove_dna(self) -> dict:
+        """Remove user approval (for re-editing)."""
+        dna = self.store.read_dna()
+        dna["approved_by_user"] = False
+        dna["approved_at"] = None
+        self.store.write_dna(dna)
+        return dna
+
+    def rescan(self) -> dict:
+        """
+        Re-scan the project and update tech stack info in the DNA.
+        Preserves problem statement, solution, and user-entered data.
+        """
+        scan_result = self.scanner.scan()
+        dna = self.store.read_dna()
+
+        # Update only auto-detected fields
+        dna["tech_stack"]["languages"] = scan_result["languages"]
+        dna["tech_stack"]["frameworks"] = scan_result["frameworks"]
+        dna["tech_stack"]["databases"] = scan_result["databases"]
+        dna["tech_stack"]["tools"] = scan_result["tools"]
+        dna["tech_stack"]["package_managers"] = scan_result["package_managers"]
+        dna["tech_stack"]["dependencies"] = scan_result["dependencies"]
+        dna["architecture"]["key_files"] = scan_result["key_files"]
+        dna["architecture"]["directory_structure"] = scan_result["directory_structure"]
+
+        self.store.write_dna(dna)
+        return dna
+
+    def set_problem(self, problem: str) -> dict:
+        """Set or update the problem statement."""
+        return self.update_dna({"problem_statement": problem})
+
+    def set_solution(self, solution: str) -> dict:
+        """Set or update the proposed solution."""
+        return self.update_dna({"proposed_solution": solution})
+
+    def set_architecture(self, pattern: str = "", description: str = "") -> dict:
+        """Set or update the architecture details."""
+        updates = {}
+        if pattern:
+            updates.setdefault("architecture", {})["pattern"] = pattern
+        if description:
+            updates.setdefault("architecture", {})["description"] = description
+        return self.update_dna(updates)
+
+    def add_guideline(self, guideline: str) -> dict:
+        """Add a project guideline."""
+        dna = self.store.read_dna()
+        if guideline not in dna.get("guidelines", []):
+            dna.setdefault("guidelines", []).append(guideline)
+            self.store.write_dna(dna)
+        return dna
+
+    def add_constraint(self, constraint: str) -> dict:
+        """Add a project constraint."""
+        dna = self.store.read_dna()
+        if constraint not in dna.get("constraints", []):
+            dna.setdefault("constraints", []).append(constraint)
+            self.store.write_dna(dna)
+        return dna
+
+    def set_phase(self, phase: str) -> dict:
+        """Set the current project phase."""
+        return self.update_dna({"current_phase": phase})
+
+    def _deep_update(self, base: dict, updates: dict):
+        """Recursively merge updates into the base dictionary."""
+        for key, value in updates.items():
+            if isinstance(value, dict) and key in base and isinstance(base[key], dict):
+                self._deep_update(base[key], value)
+            else:
+                base[key] = value

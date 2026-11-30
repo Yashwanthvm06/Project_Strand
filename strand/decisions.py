@@ -1,0 +1,214 @@
+"""
+🧬 Strand DNA — Decision Lock System
+Locks user-approved decisions to prevent AI drift.
+Once a decision is locked, no AI can override it without explicit user approval.
+"""
+
+import json
+import uuid
+from datetime import datetime
+from typing import List, Optional
+
+from .store import StrandStore
+
+
+class DecisionLock:
+    """Manages project decisions and their lock status."""
+
+    CATEGORIES = [
+        "stack",        # Technology stack choices
+        "architecture", # Architectural patterns and structure
+        "pattern",      # Design patterns and coding conventions
+        "dependency",   # Specific dependency choices
+        "structure",    # File/folder structure decisions
+        "workflow",     # Development workflow decisions
+        "convention",   # Naming, formatting, and style conventions
+        "api",          # API design decisions
+        "database",     # Database schema and design decisions
+        "other",        # Anything else
+    ]
+
+    def __init__(self, store: StrandStore):
+        self.store = store
+
+    def add_decision(
+        self,
+        title: str,
+        description: str,
+        category: str = "other",
+        locked: bool = True,
+        reason: str = "",
+    ) -> dict:
+        """
+        Add a new decision and optionally lock it.
+
+        Args:
+            title: Short title (e.g., "Use PostgreSQL for database")
+            description: Detailed description of what was decided
+            category: One of the CATEGORIES
+            locked: Whether to lock immediately
+            reason: Why this decision was made
+        """
+        if category not in self.CATEGORIES:
+            category = "other"
+
+        data = self.store.read_decisions()
+        decision = {
+            "id": f"dec_{uuid.uuid4().hex[:8]}",
+            "category": category,
+            "title": title,
+            "description": description,
+            "locked": locked,
+            "locked_at": datetime.now().isoformat() if locked else None,
+            "created_at": datetime.now().isoformat(),
+            "reason": reason,
+        }
+        data["decisions"].append(decision)
+        self.store.write_decisions(data)
+        return decision
+
+    def lock_decision(self, decision_id: str) -> dict:
+        """Lock an existing decision by ID."""
+        data = self.store.read_decisions()
+        for dec in data["decisions"]:
+            if dec["id"] == decision_id:
+                dec["locked"] = True
+                dec["locked_at"] = datetime.now().isoformat()
+                self.store.write_decisions(data)
+                return dec
+        raise ValueError(f"Decision not found: {decision_id}")
+
+    def unlock_decision(self, decision_id: str) -> dict:
+        """Unlock a decision (requires user approval)."""
+        data = self.store.read_decisions()
+        for dec in data["decisions"]:
+            if dec["id"] == decision_id:
+                dec["locked"] = False
+                dec["locked_at"] = None
+                self.store.write_decisions(data)
+                return dec
+        raise ValueError(f"Decision not found: {decision_id}")
+
+    def remove_decision(self, decision_id: str) -> dict:
+        """Remove a decision entirely."""
+        data = self.store.read_decisions()
+        original_len = len(data["decisions"])
+        data["decisions"] = [d for d in data["decisions"] if d["id"] != decision_id]
+        if len(data["decisions"]) == original_len:
+            raise ValueError(f"Decision not found: {decision_id}")
+        self.store.write_decisions(data)
+        return {"removed": decision_id}
+
+    def list_decisions(
+        self,
+        category: Optional[str] = None,
+        locked_only: bool = False,
+    ) -> List[dict]:
+        """
+        List decisions with optional filtering.
+
+        Args:
+            category: Filter by category (None for all)
+            locked_only: If True, only return locked decisions
+        """
+        data = self.store.read_decisions()
+        decisions = data["decisions"]
+        if category:
+            decisions = [d for d in decisions if d["category"] == category]
+        if locked_only:
+            decisions = [d for d in decisions if d["locked"]]
+        return decisions
+
+    def get_locked_constraints(self) -> str:
+        """
+        Generate a formatted string of all locked decisions.
+        Used in AI onboarding to clearly communicate what cannot be changed.
+        """
+        locked = self.list_decisions(locked_only=True)
+        if not locked:
+            return "## 🔒 LOCKED DECISIONS\nNo decisions locked yet."
+
+        lines = [
+            "## 🔒 LOCKED DECISIONS — DO NOT MODIFY THESE",
+            "",
+            "The following decisions have been approved and locked by the user.",
+            "You MUST NOT change, override, or work around these decisions.",
+            "If you believe a locked decision needs to change, ASK the user first.",
+            "",
+        ]
+
+        # Group by category
+        by_category = {}
+        for dec in locked:
+            cat = dec["category"]
+            by_category.setdefault(cat, []).append(dec)
+
+        for cat, decs in sorted(by_category.items()):
+            lines.append(f"### [{cat.upper()}]")
+            for dec in decs:
+                lines.append(f"- **{dec['title']}** (ID: {dec['id']})")
+                lines.append(f"  {dec['description']}")
+                if dec.get("reason"):
+                    lines.append(f"  _Reason: {dec['reason']}_")
+                lines.append("")
+
+        return "\n".join(lines)
+
+    def check_violation(
+        self,
+        proposed_action: str,
+        proposed_category: Optional[str] = None,
+    ) -> dict:
+        """
+        Check if a proposed action violates any locked decisions.
+
+        Args:
+            proposed_action: Description of what the AI wants to do
+            proposed_category: Category of the proposed change
+
+        Returns:
+            Dict with has_violations, violations list, and message
+        """
+        locked = self.list_decisions(locked_only=True)
+        violations = []
+        proposed_lower = proposed_action.lower()
+
+        for dec in locked:
+            # Build keyword set from the decision
+            dec_text = f"{dec['title']} {dec['description']}".lower()
+            dec_keywords = set(
+                word for word in dec_text.split()
+                if len(word) > 3 and word.isalnum()
+            )
+
+            # Check for keyword overlap
+            matching_keywords = [
+                kw for kw in dec_keywords
+                if kw in proposed_lower
+            ]
+
+            # Check category match
+            category_match = (
+                proposed_category
+                and proposed_category == dec["category"]
+            )
+
+            if matching_keywords or category_match:
+                violations.append({
+                    "decision_id": dec["id"],
+                    "decision_title": dec["title"],
+                    "decision_category": dec["category"],
+                    "matching_keywords": matching_keywords[:10],
+                    "severity": "high",
+                })
+
+        return {
+            "has_violations": len(violations) > 0,
+            "violation_count": len(violations),
+            "violations": violations,
+            "message": (
+                f"⚠️ DRIFT ALERT: {len(violations)} locked decision(s) may be affected by this action."
+                if violations
+                else "✅ No violations detected. Action appears safe."
+            ),
+        }
