@@ -2,19 +2,20 @@
 🧬 Strand DNA — MCP Server
 AI Project Governance via Model Context Protocol.
 
-The main entry point that exposes all Strand tools and resources
-to any MCP-compatible client (Claude Desktop, Cursor, Antigravity,
-VS Code, Continue.dev, etc.)
+Maintains project continuity across AI sessions, locks user-approved
+decisions, tracks milestone progress, and detects architectural drift.
+Designed so users just talk in plain English — the AI handles Strand
+automatically in the background.
 
 Usage:
-    python -m strand.server                          # Uses CWD
-    STRAND_PROJECT_ROOT=/path python -m strand.server # Specific project
+    python -m strand                                  # Uses CWD
+    STRAND_PROJECT_ROOT=/path python -m strand        # Specific project
 """
 
+from datetime import datetime
 import json
 import os
 import sys
-from typing import Optional
 
 from mcp.server.mcpserver import MCPServer
 
@@ -27,17 +28,32 @@ from .drift import DriftDetector
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# Server Setup
+# Server Setup & Background AI Instructions
 # ═══════════════════════════════════════════════════════════════════════
+
+INSTRUCTIONS = """
+You are connected to Strand DNA, a project governance and continuity server.
+Users should NEVER have to memorize or type tool names — handle Strand invisibly
+from natural English:
+
+1. START OF SESSION: Before reading or editing code, call
+   `strand_session(action="start", model_name="<your model>")` to load the
+   project's DNA, locked decisions, and current progress.
+2. NATURAL LANGUAGE MAPPING:
+   - "Start tracking / set up this project" -> `strand_setup`
+   - "Remember we chose X / don't change Y" -> `strand_decisions(action="lock", ...)`
+   - "Approve the plan / lock this stack" -> `strand_dna(action="approve")`
+   - "What's left / how far along are we?" -> `strand_progress(action="report")`
+   - "I'm switching AIs / save my progress" -> `strand_session(action="end", ...)` or `"handoff"`
+3. BEFORE ARCHITECTURE OR DEPENDENCY CHANGES: Call `strand_check_drift(...)` first.
+   If it returns BLOCKED, stop and ask the user before proceeding.
+4. AS YOU WORK: Update task progress with `strand_progress(action="update_task", ...)`
+   and log your session with `strand_session(action="end", ...)` before finishing.
+""".strip()
 
 mcp = MCPServer(
     "strand-dna",
-    description=(
-        "🧬 Strand DNA — AI Project Governance MCP Server. "
-        "Maintains project continuity across AI sessions, locks user-approved "
-        "decisions, tracks milestone progress, and detects architectural drift. "
-        "Call strand_onboard FIRST when starting any work session."
-    ),
+    instructions=INSTRUCTIONS,
 )
 
 # Project root: env var > CLI arg > CWD
@@ -56,26 +72,39 @@ drift_detector = DriftDetector(store)
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# 1. INITIALIZATION
+# 1. SETUP & SCANNING
 # ═══════════════════════════════════════════════════════════════════════
 
 
 @mcp.tool()
-def strand_init(
+def strand_setup(
     project_name: str = "",
     problem_statement: str = "",
     proposed_solution: str = "",
+    rescan: bool = False,
 ) -> str:
     """
-    🧬 Initialize Strand DNA for the current project.
-    Auto-scans tech stack, structure, and creates the project DNA file.
-    Run this ONCE at the start of a project.
+    Initialize Strand DNA for this project or re-scan after code/dependency changes.
+    Auto-detects languages, frameworks, databases, tools, and folder structure.
 
     Args:
-        project_name: Name of the project (auto-detected from directory if empty)
+        project_name: Project name (auto-detected if empty)
         problem_statement: What problem this project solves
-        proposed_solution: The proposed approach/solution
+        proposed_solution: The agreed solution approach
+        rescan: Set true to re-scan an already-initialized project without resetting user notes
     """
+    if rescan:
+        if not store.is_initialized():
+            return "❌ Strand is not initialized yet. Call strand_setup with rescan=False first."
+        dna = dna_gen.rescan()
+        return (
+            f"✅ Project re-scanned.\n\n"
+            f"Languages: {', '.join(dna['tech_stack']['languages']) or 'none detected'}\n"
+            f"Frameworks: {', '.join(dna['tech_stack']['frameworks']) or 'none detected'}\n"
+            f"Databases: {', '.join(dna['tech_stack']['databases']) or 'none detected'}\n"
+            f"Tools: {', '.join(dna['tech_stack']['tools']) or 'none detected'}"
+        )
+
     store.initialize()
     dna = dna_gen.generate_dna(project_name, problem_statement, proposed_solution)
 
@@ -90,11 +119,10 @@ def strand_init(
                 "tools": dna["tech_stack"]["tools"],
             },
             "next_steps": [
-                "Review the detected stack with strand_get_dna",
-                "Update problem/solution with strand_update_dna if needed",
-                "Approve the DNA with strand_approve_dna",
-                "Add milestones with strand_add_milestone",
-                "Lock important decisions with strand_lock_decision",
+                "Review the detected stack with strand_dna(action='get')",
+                "Approve the baseline with strand_dna(action='approve')",
+                "Lock key choices with strand_decisions(action='lock', ...)",
+                "Add milestones with strand_progress(action='add_milestone', ...)",
             ],
         },
         indent=2,
@@ -102,148 +130,204 @@ def strand_init(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# 2. MANDATORY ONBOARDING
+# 2. SESSION LIFECYCLE (Start/Onboard, End, Handoff, Quick Status)
 # ═══════════════════════════════════════════════════════════════════════
 
 
 @mcp.tool()
-def strand_onboard(model_name: str = "unknown") -> str:
+def strand_session(
+    action: str = "start",
+    model_name: str = "unknown",
+    session_id: str = "",
+    summary: str = "",
+    work_done: str = "",
+    files_modified: str = "",
+) -> str:
     """
-    🚦 MANDATORY — Call this FIRST when starting work on a project.
-
-    Returns the full project context including: identity, problem/solution,
-    tech stack, locked decisions, progress, and session history.
-    You MUST read and follow everything in the onboarding briefing.
+    Manage AI work sessions and continuity between models.
 
     Args:
-        model_name: Which AI model is working (claude, gemini, gpt, copilot, etc.)
+        action:
+            - "start": Call FIRST in every session to read DNA, locked decisions, and progress.
+            - "end": Log what you accomplished before finishing or switching models.
+            - "handoff": Generate a full handoff summary for the next AI.
+            - "status": Quick one-glance project status (progress %, phase, next task).
+        model_name: For "start" — which AI is working (claude, gemini, gpt, etc.)
+        session_id: For "end" — the session ID returned by action="start"
+        summary: For "end" — brief summary of what was accomplished
+        work_done: For "end" — comma-separated list of completed items
+        files_modified: For "end" — comma-separated list of modified files
     """
     if not store.is_initialized():
         return (
-            "❌ Strand DNA not initialized for this project.\n"
-            "Run strand_init first to create the project DNA."
+            "❌ Strand DNA is not initialized for this project.\n"
+            "Call strand_setup first to initialize it."
         )
 
-    session = onboarding_gate.start_session(model_name)
-    briefing = onboarding_gate.generate_onboarding()
+    if action == "start":
+        session = onboarding_gate.start_session(model_name)
+        briefing = onboarding_gate.generate_onboarding()
+        return f"📋 Session ID: {session['id']}\n\n{briefing}"
 
-    return f"📋 Session ID: {session['id']}\n\n{briefing}"
+    if action == "status":
+        dna = dna_gen.get_dna()
+        prog = progress_tracker.get_progress()
+        locked_count = len(decision_lock.list_decisions(locked_only=True))
+        total_decisions = len(decision_lock.list_decisions())
+        next_task_obj = progress_tracker.get_next_task()
+        next_task = next_task_obj["title"] if next_task_obj else "No tasks defined"
+        total_ms = len(prog["milestones"])
+        completed_ms = sum(1 for ms in prog["milestones"] if ms["status"] == "completed")
+        pct = prog.get("overall_progress", 0)
+        filled = int(pct / 5)
+        bar = "█" * filled + "░" * (20 - filled)
+
+        return (
+            f"🧬 STRAND DNA — PROJECT STATUS\n"
+            f"{'━' * 50}\n"
+            f"📌 Project:      {dna.get('project_name', 'Unknown')}\n"
+            f"📊 Progress:     [{bar}] {pct:.1f}%\n"
+            f"🏷️ Phase:        {dna.get('current_phase') or 'Not set'}\n"
+            f"🎯 Milestones:   {completed_ms}/{total_ms} completed\n"
+            f"🔒 Decisions:    {locked_count} locked / {total_decisions} total\n"
+            f"🤖 AI Sessions:  {dna.get('ai_sessions_count', 0)}\n"
+            f"✅ DNA Approved: {'Yes' if dna.get('approved_by_user') else 'No'}\n"
+            f"➡️ Next Task:    {next_task}\n"
+            f"{'━' * 50}"
+        )
+
+    if action == "end":
+        if not session_id:
+            last = onboarding_gate.get_last_session()
+            if not last:
+                return "❌ No active session found. Provide session_id from strand_session(action='start')."
+            session_id = last["id"]
+        try:
+            work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
+            files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
+            session = onboarding_gate.end_session(session_id, summary, work_list, files_list)
+            return (
+                f"✅ Session ended and logged.\n"
+                f"Summary: {session['summary']}\n"
+                f"Work items: {len(work_list)}\n"
+                f"Files modified: {len(files_list)}\n\n"
+                f"The next AI session will see this automatically."
+            )
+        except ValueError as e:
+            return f"❌ {e}"
+
+    if action == "handoff":
+        dna = dna_gen.get_dna()
+        progress_report = progress_tracker.get_progress_report()
+        locked = decision_lock.get_locked_constraints()
+        last_session = onboarding_gate.get_last_session()
+
+        handoff = [
+            "# 🧬 STRAND DNA — HANDOFF DOCUMENT",
+            f"**Project:** {dna.get('project_name', 'Unknown')}",
+            f"**Generated:** {datetime.now().isoformat()}",
+            "",
+        ]
+        if last_session:
+            handoff.append("## 📌 Last Session Summary")
+            handoff.append(f"- **Model:** {last_session.get('model', 'Unknown')}")
+            handoff.append(f"- **Started:** {last_session.get('started_at', 'N/A')[:16]}")
+            if last_session.get("summary"):
+                handoff.append(f"- **Summary:** {last_session['summary']}")
+            if last_session.get("work_done"):
+                handoff.append("- **Work completed:**")
+                for w in last_session["work_done"]:
+                    handoff.append(f"  - ✅ {w}")
+            if last_session.get("files_modified"):
+                handoff.append(f"- **Files touched:** {', '.join(last_session['files_modified'])}")
+            handoff.append("")
+
+        handoff.extend([progress_report, "", locked, ""])
+        if dna.get("current_phase"):
+            handoff.extend([f"## 🏷️ Current Phase: {dna['current_phase']}", ""])
+        if dna.get("guidelines"):
+            handoff.append("## 📏 Guidelines to Follow")
+            handoff.extend([f"- {g}" for g in dna["guidelines"]])
+            handoff.append("")
+        if dna.get("constraints"):
+            handoff.append("## 🚫 Constraints")
+            handoff.extend([f"- {c}" for c in dna["constraints"]])
+
+        return "\n".join(handoff)
+
+    return "❌ Unknown action. Use: start | end | handoff | status"
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# 3. DNA MANAGEMENT
+# 3. PROJECT DNA, GUIDELINES & CONSTRAINTS
 # ═══════════════════════════════════════════════════════════════════════
 
 
 @mcp.tool()
-def strand_get_dna() -> str:
-    """Get the complete project DNA — identity, stack, architecture, constraints, and status."""
-    if not store.is_initialized():
-        return "❌ Strand not initialized. Run strand_init first."
-    return json.dumps(dna_gen.get_dna(), indent=2)
-
-
-@mcp.tool()
-def strand_update_dna(section: str, value: str) -> str:
+def strand_dna(
+    action: str = "get",
+    section: str = "",
+    value: str = "",
+) -> str:
     """
-    Update a specific section of the project DNA.
+    Read, approve, or update the Project DNA, guidelines, and constraints.
 
     Args:
-        section: Section to update. Supported:
-            - problem_statement
-            - proposed_solution
-            - architecture.pattern
-            - architecture.description
-            - current_phase
-            - guidelines (JSON array string)
-            - constraints (JSON array string)
-            - working_environment.os
-        value: New value (plain string or JSON string for complex fields)
+        action:
+            - "get": Return the full project DNA JSON.
+            - "approve": Mark the current DNA as approved by the user.
+            - "update": Update a DNA field (set section & value).
+              Sections: problem_statement, proposed_solution, architecture.pattern,
+              architecture.description, current_phase, working_environment.os
+            - "add_guideline": Add a coding/workflow guideline (pass text in value).
+            - "add_constraint": Add a hard constraint no AI may violate (pass text in value).
+        section: Dot-notation field path when action="update"
+        value: Text or JSON string for update / add_guideline / add_constraint
     """
     if not store.is_initialized():
-        return "❌ Strand not initialized."
+        return "❌ Strand not initialized. Call strand_setup first."
 
-    # Build nested update dict from dot-notation path
-    parts = section.split(".")
-    updates = {}
-    current = updates
-    for i, part in enumerate(parts):
-        if i == len(parts) - 1:
-            # Try parsing as JSON first, fall back to plain string
-            try:
-                current[part] = json.loads(value)
-            except (json.JSONDecodeError, TypeError):
-                current[part] = value
-        else:
-            current[part] = {}
-            current = current[part]
+    if action == "get":
+        return json.dumps(dna_gen.get_dna(), indent=2)
 
-    dna = dna_gen.update_dna(updates)
-    return f"✅ DNA section '{section}' updated successfully."
+    if action == "approve":
+        dna = dna_gen.approve_dna()
+        return (
+            f"✅ Project DNA APPROVED at {dna.get('approved_at')}.\n"
+            f"The tech stack, architecture, and approach are now the official baseline."
+        )
 
+    if action == "update":
+        if not section:
+            return "❌ Provide 'section' and 'value' to update."
+        parts = section.split(".")
+        updates = {}
+        current = updates
+        for i, part in enumerate(parts):
+            if i == len(parts) - 1:
+                try:
+                    current[part] = json.loads(value)
+                except (json.JSONDecodeError, TypeError):
+                    current[part] = value
+            else:
+                current[part] = {}
+                current = current[part]
+        dna_gen.update_dna(updates)
+        return f"✅ DNA section '{section}' updated successfully."
 
-@mcp.tool()
-def strand_approve_dna() -> str:
-    """
-    ✅ User approves the current project DNA.
-    After approval, the stack and architecture become the locked baseline.
-    Any AI that connects will see this as the approved foundation.
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    dna = dna_gen.approve_dna()
-    return (
-        f"✅ Project DNA APPROVED at {dna.get('approved_at')}.\n"
-        f"The tech stack, architecture, and approach are now the official baseline.\n"
-        f"All future AI sessions will be required to follow this DNA."
-    )
+    if action == "add_guideline":
+        if not value:
+            return "❌ Provide the guideline text in 'value'."
+        dna_gen.add_guideline(value)
+        return f"✅ Guideline added: {value}"
 
+    if action == "add_constraint":
+        if not value:
+            return "❌ Provide the constraint text in 'value'."
+        dna_gen.add_constraint(value)
+        return f"🚫 Constraint added: {value}"
 
-@mcp.tool()
-def strand_rescan() -> str:
-    """
-    Re-scan the project directory to detect stack changes.
-    Useful after adding new dependencies or restructuring files.
-    Preserves user-entered data (problem, solution, guidelines).
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    dna = dna_gen.rescan()
-    return (
-        f"✅ Project re-scanned.\n\n"
-        f"Languages: {', '.join(dna['tech_stack']['languages']) or 'none detected'}\n"
-        f"Frameworks: {', '.join(dna['tech_stack']['frameworks']) or 'none detected'}\n"
-        f"Databases: {', '.join(dna['tech_stack']['databases']) or 'none detected'}\n"
-        f"Tools: {', '.join(dna['tech_stack']['tools']) or 'none detected'}"
-    )
-
-
-@mcp.tool()
-def strand_add_guideline(guideline: str) -> str:
-    """
-    Add a project guideline that all AI sessions must follow.
-
-    Args:
-        guideline: The guideline text (e.g., "Always use async/await, never callbacks")
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    dna_gen.add_guideline(guideline)
-    return f"✅ Guideline added: {guideline}"
-
-
-@mcp.tool()
-def strand_add_constraint(constraint: str) -> str:
-    """
-    Add a project constraint that no AI session may violate.
-
-    Args:
-        constraint: The constraint text (e.g., "Do NOT use any CSS framework besides Tailwind")
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    dna_gen.add_constraint(constraint)
-    return f"🚫 Constraint added: {constraint}"
+    return "❌ Unknown action. Use: get | approve | update | add_guideline | add_constraint"
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -252,80 +336,74 @@ def strand_add_constraint(constraint: str) -> str:
 
 
 @mcp.tool()
-def strand_lock_decision(
-    title: str,
-    description: str,
+def strand_decisions(
+    action: str = "list",
+    title: str = "",
+    description: str = "",
     category: str = "other",
     reason: str = "",
+    decision_id: str = "",
+    locked_only: bool = False,
 ) -> str:
     """
-    🔒 Lock a project decision. Locked decisions CANNOT be changed
-    by any AI without explicit user approval.
+    Lock, unlock, or list user-approved project decisions to prevent AI drift.
 
     Args:
-        title: Short title (e.g., "Use PostgreSQL for database")
-        description: Detailed description of what was decided
+        action:
+            - "list": List decisions (filter with category / locked_only).
+            - "lock": Lock a new decision (requires title & description).
+            - "unlock": Unlock a decision by decision_id (only with user approval).
+        title: Short title for action="lock" (e.g. "Use PostgreSQL")
+        description: What was decided and what must not be changed
         category: stack | architecture | pattern | dependency | structure | workflow | convention | api | database | other
         reason: Why this decision was made
+        decision_id: Decision ID for action="unlock" (e.g. dec_a1b2c3d4)
+        locked_only: For action="list", show only locked decisions
     """
     if not store.is_initialized():
-        return "❌ Strand not initialized."
-    dec = decision_lock.add_decision(title, description, category, locked=True, reason=reason)
-    return (
-        f"🔒 Decision LOCKED\n"
-        f"Title: {dec['title']}\n"
-        f"Category: [{dec['category']}]\n"
-        f"ID: {dec['id']}\n"
-        f"All future AI sessions will be required to respect this decision."
-    )
+        return "❌ Strand not initialized. Call strand_setup first."
 
+    if action == "lock":
+        if not title or not description:
+            return "❌ Both 'title' and 'description' are required to lock a decision."
+        dec = decision_lock.add_decision(title, description, category, locked=True, reason=reason)
+        return (
+            f"🔒 Decision LOCKED\n"
+            f"Title: {dec['title']}\n"
+            f"Category: [{dec['category']}]\n"
+            f"ID: {dec['id']}\n"
+            f"All future AI sessions must respect this decision."
+        )
 
-@mcp.tool()
-def strand_unlock_decision(decision_id: str) -> str:
-    """
-    🔓 Unlock a previously locked decision.
-    Only do this with explicit user approval.
+    if action == "unlock":
+        if not decision_id:
+            return "❌ Provide 'decision_id' to unlock."
+        try:
+            dec = decision_lock.unlock_decision(decision_id)
+            return f"🔓 Decision UNLOCKED: {dec['title']}"
+        except ValueError as e:
+            return f"❌ {e}"
 
-    Args:
-        decision_id: The decision ID (e.g., dec_a1b2c3d4)
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    try:
-        dec = decision_lock.unlock_decision(decision_id)
-        return f"🔓 Decision UNLOCKED: {dec['title']}\nThis decision can now be changed by AI sessions."
-    except ValueError as e:
-        return f"❌ {e}"
+    if action == "list":
+        decisions = decision_lock.list_decisions(
+            category=category if category and category != "other" else None,
+            locked_only=locked_only,
+        )
+        if not decisions:
+            return "No decisions found matching the filter."
 
+        lines = [f"Found {len(decisions)} decision(s):\n"]
+        for dec in decisions:
+            lock_icon = "🔒" if dec["locked"] else "🔓"
+            lines.append(f"{lock_icon} **{dec['title']}** [{dec['category']}]")
+            lines.append(f"   ID: {dec['id']}")
+            lines.append(f"   {dec['description']}")
+            if dec.get("reason"):
+                lines.append(f"   Reason: {dec['reason']}")
+            lines.append("")
+        return "\n".join(lines)
 
-@mcp.tool()
-def strand_list_decisions(category: str = "", locked_only: bool = False) -> str:
-    """
-    List all project decisions.
-
-    Args:
-        category: Filter by category (empty for all). Options: stack, architecture, pattern, dependency, structure, workflow, convention, api, database, other
-        locked_only: If true, only show locked decisions
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    decisions = decision_lock.list_decisions(
-        category=category if category else None,
-        locked_only=locked_only,
-    )
-    if not decisions:
-        return "No decisions found matching the filter."
-
-    lines = [f"Found {len(decisions)} decision(s):\n"]
-    for dec in decisions:
-        lock_icon = "🔒" if dec["locked"] else "🔓"
-        lines.append(f"{lock_icon} **{dec['title']}** [{dec['category']}]")
-        lines.append(f"   ID: {dec['id']}")
-        lines.append(f"   {dec['description']}")
-        if dec.get("reason"):
-            lines.append(f"   Reason: {dec['reason']}")
-        lines.append("")
-    return "\n".join(lines)
+    return "❌ Unknown action. Use: list | lock | unlock"
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -334,99 +412,82 @@ def strand_list_decisions(category: str = "", locked_only: bool = False) -> str:
 
 
 @mcp.tool()
-def strand_add_milestone(
-    title: str,
+def strand_progress(
+    action: str = "report",
+    title: str = "",
     description: str = "",
     tasks: str = "",
-) -> str:
-    """
-    Add a project milestone with optional tasks.
-
-    Args:
-        title: Milestone title (e.g., "Authentication System")
-        description: What completing this milestone achieves
-        tasks: Comma-separated task titles (e.g., "Setup DB,Create models,Build API,Write tests")
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    task_list = [t.strip() for t in tasks.split(",") if t.strip()] if tasks else []
-    ms = progress_tracker.add_milestone(title, description, task_list)
-    prog = progress_tracker.get_progress()
-
-    return (
-        f"✅ Milestone added: {ms['title']}\n"
-        f"ID: {ms['id']}\n"
-        f"Tasks: {len(ms['tasks'])}\n"
-        f"Overall progress: {prog['overall_progress']:.1f}%"
-    )
-
-
-@mcp.tool()
-def strand_add_task(
-    milestone_id: str,
-    title: str,
-    notes: str = "",
-) -> str:
-    """
-    Add a task to an existing milestone.
-
-    Args:
-        milestone_id: ID of the milestone (e.g., ms_a1b2c3d4)
-        title: Task title
-        notes: Additional context or implementation notes
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    try:
-        task = progress_tracker.add_task(milestone_id, title, notes)
-        return f"✅ Task added: {task['title']}\nID: {task['id']}"
-    except ValueError as e:
-        return f"❌ {e}"
-
-
-@mcp.tool()
-def strand_update_task(
-    task_id: str,
-    status: str,
+    milestone_id: str = "",
+    task_id: str = "",
+    status: str = "",
     completed_by: str = "",
     notes: str = "",
 ) -> str:
     """
-    Update a task's status. Use this to track progress as you work.
+    Track project milestones, tasks, and % completion across AI sessions.
 
     Args:
-        task_id: ID of the task (e.g., task_a1b2c3d4)
-        status: not_started | in_progress | completed | blocked
-        completed_by: Who did this work (claude, gemini, gpt, user, etc.)
-        notes: Notes about the work done or why it's blocked
+        action:
+            - "report": Show progress %, milestones, tasks, and the next task.
+            - "add_milestone": Create a milestone (title, description, comma-separated tasks).
+            - "add_task": Add a task to an existing milestone_id (title, notes).
+            - "update_task": Update a task_id status (not_started | in_progress | completed | blocked).
+        title: Milestone or task title
+        description: Milestone description
+        tasks: Comma-separated task titles when adding a milestone
+        milestone_id: Milestone ID when adding a task
+        task_id: Task ID when updating a task
+        status: New status for update_task
+        completed_by: Which AI/user completed the task (claude, gemini, gpt, user)
+        notes: Additional notes
     """
     if not store.is_initialized():
-        return "❌ Strand not initialized."
-    try:
-        task = progress_tracker.update_task(
-            task_id,
-            status,
-            completed_by=completed_by if completed_by else None,
-            notes=notes if notes else None,
-        )
+        return "❌ Strand not initialized. Call strand_setup first."
+
+    if action == "report":
+        return progress_tracker.get_progress_report()
+
+    if action == "add_milestone":
+        if not title:
+            return "❌ Provide 'title' for the milestone."
+        task_list = [t.strip() for t in tasks.split(",") if t.strip()] if tasks else []
+        ms = progress_tracker.add_milestone(title, description, task_list)
         prog = progress_tracker.get_progress()
         return (
-            f"✅ Task updated: {task['title']} → {status}\n"
+            f"✅ Milestone added: {ms['title']}\n"
+            f"ID: {ms['id']}\n"
+            f"Tasks: {len(ms['tasks'])}\n"
             f"Overall progress: {prog['overall_progress']:.1f}%"
         )
-    except ValueError as e:
-        return f"❌ {e}"
 
+    if action == "add_task":
+        if not milestone_id or not title:
+            return "❌ Provide both 'milestone_id' and 'title'."
+        try:
+            task = progress_tracker.add_task(milestone_id, title, notes)
+            return f"✅ Task added: {task['title']}\nID: {task['id']}"
+        except ValueError as e:
+            return f"❌ {e}"
 
-@mcp.tool()
-def strand_progress() -> str:
-    """
-    📊 Get the full progress report with visual progress bar,
-    milestone status, task details, and next recommended task.
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    return progress_tracker.get_progress_report()
+    if action == "update_task":
+        if not task_id or not status:
+            return "❌ Provide both 'task_id' and 'status'."
+        try:
+            task = progress_tracker.update_task(
+                task_id,
+                status,
+                completed_by=completed_by if completed_by else None,
+                notes=notes if notes else None,
+            )
+            prog = progress_tracker.get_progress()
+            return (
+                f"✅ Task updated: {task['title']} → {status}\n"
+                f"Overall progress: {prog['overall_progress']:.1f}%"
+            )
+        except ValueError as e:
+            return f"❌ {e}"
+
+    return "❌ Unknown action. Use: report | add_milestone | add_task | update_task"
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -440,36 +501,31 @@ def strand_check_drift(
     action_type: str = "general",
 ) -> str:
     """
-    🛡️ Check if a proposed action might violate locked decisions or cause drift.
-    Call this BEFORE making significant changes.
+    Check if a planned change violates locked decisions, stack choices, or architecture.
+    Call this BEFORE adding dependencies, modifying key files, or changing architecture.
 
     Args:
-        action_description: Describe what you plan to do.
-            For dependency changes: "add react" or "remove express"
+        action_description: What you plan to do (e.g. "add vue" or "switch REST to GraphQL")
         action_type: file_change | dependency | architecture | general
     """
     if not store.is_initialized():
-        return "❌ Strand not initialized."
+        return "❌ Strand not initialized. Call strand_setup first."
 
     if action_type == "dependency":
         parts = action_description.strip().split(maxsplit=1)
-        action = parts[0] if parts else "add"
+        act = parts[0] if parts else "add"
         package = parts[1] if len(parts) > 1 else action_description
-        result = drift_detector.check_dependency_change(action, package)
+        result = drift_detector.check_dependency_change(act, package)
     elif action_type == "architecture":
-        result = drift_detector.check_architecture_change(
-            "modification", action_description
-        )
+        result = drift_detector.check_architecture_change("modification", action_description)
     elif action_type == "file_change":
         parts = action_description.split(":", maxsplit=1)
         filepath = parts[0].strip()
         desc = parts[1].strip() if len(parts) > 1 else ""
         result = drift_detector.check_file_change(filepath, desc)
     else:
-        # General check against all locked decisions
         result = drift_detector.check_file_change("general", action_description)
 
-    # Build readable response
     lines = []
     if result.get("allowed", True):
         lines.append("✅ Action appears safe to proceed.")
@@ -492,160 +548,14 @@ def strand_check_drift(
 @mcp.tool()
 def strand_drift_log(limit: int = 20) -> str:
     """
-    View recent drift detection events and their outcomes.
+    View recent drift detection events and blocks.
 
     Args:
         limit: Number of recent events to show (default: 20)
     """
     if not store.is_initialized():
-        return "❌ Strand not initialized."
+        return "❌ Strand not initialized. Call strand_setup first."
     return drift_detector.get_drift_summary()
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# 7. SESSION MANAGEMENT
-# ═══════════════════════════════════════════════════════════════════════
-
-
-@mcp.tool()
-def strand_end_session(
-    session_id: str,
-    summary: str,
-    work_done: str = "",
-    files_modified: str = "",
-) -> str:
-    """
-    End the current AI session and log what was accomplished.
-    Always call this before you finish working.
-
-    Args:
-        session_id: Session ID from strand_onboard
-        summary: Brief summary of the session's work
-        work_done: Comma-separated list of completed work items
-        files_modified: Comma-separated list of modified files
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-    try:
-        work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
-        files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
-        session = onboarding_gate.end_session(session_id, summary, work_list, files_list)
-        return (
-            f"✅ Session ended and logged.\n"
-            f"Summary: {session['summary']}\n"
-            f"Work items: {len(work_list)}\n"
-            f"Files modified: {len(files_list)}\n\n"
-            f"The next AI session will see this in its onboarding briefing."
-        )
-    except ValueError as e:
-        return f"❌ {e}"
-
-
-@mcp.tool()
-def strand_handoff() -> str:
-    """
-    📋 Generate a comprehensive handoff document for the next AI session.
-    Use this when you're about to hit a rate limit or finish working.
-    The handoff captures the current state so the next AI can continue seamlessly.
-    """
-    if not store.is_initialized():
-        return "❌ Strand not initialized."
-
-    dna = dna_gen.get_dna()
-    progress_report = progress_tracker.get_progress_report()
-    locked = decision_lock.get_locked_constraints()
-    last_session = onboarding_gate.get_last_session()
-
-    handoff = []
-    handoff.append("# 🧬 STRAND DNA — HANDOFF DOCUMENT")
-    handoff.append(f"**Project:** {dna.get('project_name', 'Unknown')}")
-    handoff.append(f"**Generated:** {__import__('datetime').datetime.now().isoformat()}")
-    handoff.append("")
-
-    if last_session:
-        handoff.append("## 📌 Last Session Summary")
-        handoff.append(f"- **Model:** {last_session.get('model', 'Unknown')}")
-        handoff.append(f"- **Started:** {last_session.get('started_at', 'N/A')[:16]}")
-        if last_session.get("summary"):
-            handoff.append(f"- **Summary:** {last_session['summary']}")
-        if last_session.get("work_done"):
-            handoff.append("- **Work completed:**")
-            for w in last_session["work_done"]:
-                handoff.append(f"  - ✅ {w}")
-        if last_session.get("files_modified"):
-            handoff.append(f"- **Files touched:** {', '.join(last_session['files_modified'])}")
-        handoff.append("")
-
-    handoff.append(progress_report)
-    handoff.append("")
-    handoff.append(locked)
-    handoff.append("")
-
-    if dna.get("current_phase"):
-        handoff.append(f"## 🏷️ Current Phase: {dna['current_phase']}")
-        handoff.append("")
-
-    if dna.get("guidelines"):
-        handoff.append("## 📏 Guidelines to Follow")
-        for g in dna["guidelines"]:
-            handoff.append(f"- {g}")
-        handoff.append("")
-
-    if dna.get("constraints"):
-        handoff.append("## 🚫 Constraints")
-        for c in dna["constraints"]:
-            handoff.append(f"- {c}")
-
-    return "\n".join(handoff)
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# 8. QUICK STATUS
-# ═══════════════════════════════════════════════════════════════════════
-
-
-@mcp.tool()
-def strand_status() -> str:
-    """
-    🧬 Quick project overview: name, progress %, phase, sessions, and next task.
-    A fast way to check where the project stands.
-    """
-    if not store.is_initialized():
-        return (
-            "❌ Strand DNA not initialized for this project.\n"
-            "Run strand_init to get started."
-        )
-
-    dna = dna_gen.get_dna()
-    prog = progress_tracker.get_progress()
-    locked_count = len(decision_lock.list_decisions(locked_only=True))
-    total_decisions = len(decision_lock.list_decisions())
-
-    # Find next task
-    next_task_obj = progress_tracker.get_next_task()
-    next_task = next_task_obj["title"] if next_task_obj else "No tasks defined"
-
-    # Count milestones
-    total_ms = len(prog["milestones"])
-    completed_ms = sum(1 for ms in prog["milestones"] if ms["status"] == "completed")
-
-    pct = prog.get("overall_progress", 0)
-    filled = int(pct / 5)
-    bar = "█" * filled + "░" * (20 - filled)
-
-    return (
-        f"🧬 STRAND DNA — PROJECT STATUS\n"
-        f"{'━' * 50}\n"
-        f"📌 Project:      {dna.get('project_name', 'Unknown')}\n"
-        f"📊 Progress:     [{bar}] {pct:.1f}%\n"
-        f"🏷️ Phase:        {dna.get('current_phase') or 'Not set'}\n"
-        f"🎯 Milestones:   {completed_ms}/{total_ms} completed\n"
-        f"🔒 Decisions:    {locked_count} locked / {total_decisions} total\n"
-        f"🤖 AI Sessions:  {dna.get('ai_sessions_count', 0)}\n"
-        f"✅ DNA Approved: {'Yes' if dna.get('approved_by_user') else 'No'}\n"
-        f"➡️ Next Task:    {next_task}\n"
-        f"{'━' * 50}"
-    )
 
 
 # ═══════════════════════════════════════════════════════════════════════

@@ -150,8 +150,8 @@ class OnboardingGate:
         briefing.append("1. Continue from where the last session left off")
         briefing.append("2. Respect ALL locked decisions")
         briefing.append("3. Follow the approved solution approach")
-        briefing.append("4. Use strand_update_task to mark progress as you work")
-        briefing.append("5. Use strand_end_session before you finish to log your work")
+        briefing.append("4. Use strand_progress(action='update_task') to mark progress as you work")
+        briefing.append("5. Use strand_session(action='end') before you finish to log your work")
         briefing.append("6. Use strand_check_drift before making architectural changes")
         briefing.append("=" * 70)
 

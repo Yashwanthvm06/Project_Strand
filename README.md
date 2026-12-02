@@ -8,7 +8,20 @@
 
 Strand DNA solves the **#1 problem** when switching between AI assistants (Claude, Gemini, ChatGPT, Copilot): **context drift** — where the new AI changes your tech stack, rewrites approved code, or ignores decisions the previous AI made.
 
-Strand acts as a **persistent project governance layer** via MCP (Model Context Protocol). It auto-detects your project, locks your decisions, tracks progress, and **forces every AI session to onboard** before touching your code.
+You **don't need to memorize any commands**. Just talk to your AI in normal English—Strand works invisibly in the background via MCP (Model Context Protocol).
+
+---
+
+## 💬 Just Talk Normally (How You Use It)
+
+| What You Say in Plain English | What Strand Does Automatically |
+|---|---|
+| *"Start tracking this project"* | Scans your repo, detects the stack, and creates `.strand/` |
+| *"Approve this plan"* | Locks the baseline DNA for all future AI sessions |
+| *"Remember we're using PostgreSQL, don't switch it"* | Locks the decision so no AI can override it |
+| *"Set up milestones for Auth, API, and UI"* | Tracks milestones, tasks, and % completion |
+| *"I hit my limit, switching to Gemini"* | Saves a session summary and handoff briefing |
+| *"Continue the project"* (in a new AI) | New AI auto-reads the DNA, locked decisions, and next task |
 
 ---
 
@@ -17,12 +30,11 @@ Strand acts as a **persistent project governance layer** via MCP (Model Context 
 | Module | What It Does |
 |---|---|
 | 🧬 **Auto DNA Generator** | Scans your project to auto-detect tech stack, frameworks, databases, tools, and directory structure |
-| 🚦 **Mandatory Onboarding** | Forces every new AI session to read the full project context before working |
+| 🚦 **Mandatory Onboarding** | Instructs every new AI session to read the full project context before touching code |
 | 🔒 **Decision Locking** | Lock user-approved decisions (stack, architecture, patterns) — no AI can override them |
-| 📊 **Progress Tracker** | Milestones and tasks with completion %, shows each AI exactly where to continue |
-| 🛡️ **Drift Detection** | Detects when an AI tries to change locked decisions, add competing frameworks, or modify key files |
-| 📋 **Session Management** | Logs every AI session — what model was used, what was done, which files were changed |
-| 🤝 **Handoff Generator** | Creates a comprehensive handoff document when you switch AIs |
+| 📊 **Progress Tracker** | Milestones and tasks with completion %, showing each AI exactly where to continue |
+| 🛡️ **Drift Detection** | Catches and blocks competing frameworks, unwanted dependencies, or architecture switches |
+| 📋 **Session & Handoff Logs** | Logs which AI model worked, what was done, and which files changed |
 
 ---
 
@@ -31,21 +43,14 @@ Strand acts as a **persistent project governance layer** via MCP (Model Context 
 ### 1. Install
 
 ```bash
-cd strand-dna
+git clone https://github.com/Yashwanthvm06/Project_Strand.git
+cd Project_Strand
 pip install -e .
 ```
 
-Or install dependencies directly:
+### 2. Add to Your MCP Client
 
-```bash
-pip install "mcp[cli]>=1.0.0"
-```
-
-### 2. Configure Your MCP Client
-
-Add Strand DNA to your MCP client's configuration:
-
-#### Claude Desktop (`claude_desktop_config.json`)
+#### Antigravity (`~/.gemini/config/mcp_config.json`) / Claude Desktop / Cursor
 
 ```json
 {
@@ -54,207 +59,60 @@ Add Strand DNA to your MCP client's configuration:
       "command": "python",
       "args": ["-m", "strand"],
       "env": {
-        "STRAND_PROJECT_ROOT": "D:/your/project/path"
+        "STRAND_PROJECT_ROOT": "D:/path/to/your/project"
       }
     }
   }
 }
 ```
 
-#### Cursor (`.cursor/mcp.json`)
-
-```json
-{
-  "mcpServers": {
-    "strand-dna": {
-      "command": "python",
-      "args": ["-m", "strand"],
-      "env": {
-        "STRAND_PROJECT_ROOT": "D:/your/project/path"
-      }
-    }
-  }
-}
-```
-
-#### Antigravity (`.gemini/settings.json` or Plugins Manager)
-
-```json
-{
-  "mcpServers": {
-    "strand-dna": {
-      "command": "python",
-      "args": ["-m", "strand"],
-      "env": {
-        "STRAND_PROJECT_ROOT": "D:/your/project/path"
-      }
-    }
-  }
-}
-```
-
-#### VS Code / Continue.dev
-
-```json
-{
-  "mcpServers": {
-    "strand-dna": {
-      "command": "python",
-      "args": ["-m", "strand"],
-      "env": {
-        "STRAND_PROJECT_ROOT": "D:/your/project/path"
-      }
-    }
-  }
-}
-```
-
-### 3. Use It
-
-Once configured, the AI tools become available in your MCP client. Here's the workflow:
-
-```
-Step 1:  strand_init          → Initialize DNA for your project
-Step 2:  strand_approve_dna   → Review and approve the detected stack
-Step 3:  strand_lock_decision → Lock important architecture decisions
-Step 4:  strand_add_milestone → Set up progress tracking
-Step 5:  strand_onboard       → (Automatic) Every new AI session reads this first
-```
+Restart your MCP client, then just say: **"Start tracking this project with Strand."**
 
 ---
 
-## 🔧 Available Tools (20 MCP Tools)
+## 🔧 Under the Hood (7 Clean MCP Tools)
 
-### Initialization
-| Tool | Description |
-|---|---|
-| `strand_init` | Initialize Strand DNA for a project (auto-scans stack) |
-| `strand_rescan` | Re-scan project after changes |
+Instead of making the AI juggle dozens of commands, Strand exposes **7 focused tools** with built-in background instructions:
 
-### Onboarding & Sessions
-| Tool | Description |
+| Tool | Purpose |
 |---|---|
-| `strand_onboard` | 🚦 **MANDATORY** — Call first in every AI session |
-| `strand_end_session` | Log what was accomplished before finishing |
-| `strand_handoff` | Generate handoff document for the next AI |
-| `strand_status` | Quick overview of project state |
+| `strand_setup` | Initialize Strand DNA or re-scan after code/dependency changes |
+| `strand_session` | `start` (onboard), `end` (log work), `handoff`, or `status` |
+| `strand_dna` | `get`, `approve`, `update`, `add_guideline`, or `add_constraint` |
+| `strand_decisions` | `lock`, `unlock`, or `list` protected decisions |
+| `strand_progress` | `report`, `add_milestone`, `add_task`, or `update_task` |
+| `strand_check_drift` | Check before changing dependencies, key files, or architecture |
+| `strand_drift_log` | View recent drift blocks and warnings |
 
-### DNA Management
-| Tool | Description |
-|---|---|
-| `strand_get_dna` | Get the full project DNA |
-| `strand_update_dna` | Update DNA sections (problem, solution, phase, etc.) |
-| `strand_approve_dna` | User approves the DNA baseline |
-| `strand_add_guideline` | Add a guideline for all AIs to follow |
-| `strand_add_constraint` | Add a constraint no AI may violate |
-
-### Decision Locking
-| Tool | Description |
-|---|---|
-| `strand_lock_decision` | 🔒 Lock a decision (stack, architecture, pattern, etc.) |
-| `strand_unlock_decision` | 🔓 Unlock with user approval |
-| `strand_list_decisions` | List all decisions with lock status |
-
-### Progress Tracking
-| Tool | Description |
-|---|---|
-| `strand_add_milestone` | Add a milestone with tasks |
-| `strand_add_task` | Add a task to a milestone |
-| `strand_update_task` | Mark tasks as in_progress, completed, or blocked |
-| `strand_progress` | 📊 Full progress report with % completion |
-
-### Drift Detection
-| Tool | Description |
-|---|---|
-| `strand_check_drift` | 🛡️ Check if a proposed change would cause drift |
-| `strand_drift_log` | View drift detection history |
+Plus 5 MCP Resources (`strand://project/dna`, `progress`, `decisions`, `sessions`, `onboarding`).
 
 ---
 
 ## 📁 Project Data Structure
 
-Strand stores all data in a `.strand/` directory inside your project:
+Strand stores all governance data locally in a `.strand/` folder inside your project:
 
-```
+```text
 your-project/
 ├── .strand/
 │   ├── project_dna.json      # Project identity, stack, architecture
-│   ├── decisions.json         # Locked/unlocked decisions
-│   ├── progress.json          # Milestones and task tracking
-│   ├── sessions.json          # AI session history
-│   └── drift_log.json         # Drift detection events
+│   ├── decisions.json        # Locked/unlocked decisions
+│   ├── progress.json         # Milestones and task tracking
+│   ├── sessions.json         # AI session history
+│   └── drift_log.json        # Drift detection events
 ├── src/
-├── package.json
 └── ...
-```
-
-> 💡 **Tip:** Add `.strand/` to your `.gitignore` or commit it to share project governance with your team.
-
----
-
-## 🔄 Typical Workflow
-
-```
-You + Claude                    You + Gemini (after Claude limit)
-─────────────                   ──────────────────────────────────
-1. strand_init                  1. strand_onboard  ← Reads EVERYTHING
-2. Work on features             2. Sees locked decisions ← Can't change
-3. strand_lock_decision         3. Sees progress (63%) ← Knows where to continue
-4. strand_update_task           4. strand_check_drift ← Before any changes
-5. strand_end_session           5. Continues from exact point
-                                6. strand_update_task
-                                7. strand_end_session
-```
-
-### What the AI Sees on Onboarding
-
-```
-======================================================================
-🧬 STRAND DNA — MANDATORY PROJECT ONBOARDING
-======================================================================
-
-╔══════════════════════════════════════════════════════════════════╗
-║  ⚠️  READ THIS ENTIRELY BEFORE DOING ANY WORK                   ║
-║  You are CONTINUING work on an existing project.                ║
-║  Do NOT start fresh. Do NOT reinvent what's already built.      ║
-╚══════════════════════════════════════════════════════════════════╝
-
-## 📌 PROJECT IDENTITY
-- Name: my-awesome-app
-- AI Sessions So Far: 3
-- DNA Approved by User: ✅ Yes
-
-## 🎯 PROBLEM STATEMENT
-Build a task management API with real-time notifications...
-
-## 🛠️ TECH STACK — DO NOT CHANGE
-- Languages: typescript
-- Frameworks: Next.js, Express.js
-- Databases: PostgreSQL, Prisma ORM
-
-## 🔒 LOCKED DECISIONS — DO NOT MODIFY THESE
-### [STACK]
-- Use PostgreSQL (not MongoDB or SQLite)
-### [ARCHITECTURE]
-- RESTful API with Express, NOT GraphQL
-
-## 📊 PROJECT PROGRESS
-Overall Completion: 63.0%
-[████████████░░░░░░░░] 63.0%
-
-➡️ NEXT TASK: Implement notification service
-======================================================================
 ```
 
 ---
 
 ## 🏗️ Architecture
 
-```
+```text
 strand/
 ├── __init__.py         # Package metadata
 ├── __main__.py         # Entry: python -m strand
-├── server.py           # MCP server — all 20 tools + 5 resources
+├── server.py           # MCP server — 7 tools + 5 resources + AI instructions
 ├── store.py            # Core storage layer (.strand/ directory)
 ├── scanner.py          # Auto-detects tech stack from project files
 ├── dna.py              # DNA generator and manager
@@ -266,23 +124,6 @@ strand/
 
 ---
 
-## 🤝 Works With
-
-Strand DNA works with **any MCP-compatible client**:
-
-- ✅ Claude Desktop
-- ✅ Cursor
-- ✅ Antigravity
-- ✅ VS Code (via Continue.dev, Copilot, Cline)
-- ✅ Windsurf
-- ✅ Any custom MCP client
-
----
-
 ## 📄 License
 
 MIT License — see [LICENSE](LICENSE).
-
----
-
-**Built with ❤️ to solve the #1 pain of multi-AI development.**
