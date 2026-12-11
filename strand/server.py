@@ -362,7 +362,7 @@ def strand_drift_log(limit: int = 20) -> str:
     """View recent drift blocks and warnings."""
     if not store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
-    return drift_detector.get_drift_summary()
+    return drift_detector.get_drift_summary(limit=limit)
 
 
 @mcp.resource("strand://project/dna")

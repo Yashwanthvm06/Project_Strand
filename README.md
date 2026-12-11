@@ -29,12 +29,13 @@ You **don't need to memorize any commands**. Just talk to your AI in normal Engl
 
 | Module | What It Does |
 |---|---|
-| 🧬 **Auto DNA Generator** | Scans your project to auto-detect tech stack, frameworks, databases, tools, and directory structure |
-| 🚦 **Mandatory Onboarding** | Instructs every new AI session to read the full project context before touching code |
-| 🔒 **Decision Locking** | Lock user-approved decisions (stack, architecture, patterns) — no AI can override them |
-| 📊 **Progress Tracker** | Milestones and tasks with completion %, showing each AI exactly where to continue |
-| 🛡️ **Drift Detection** | Catches and blocks competing frameworks, unwanted dependencies, or architecture switches |
-| 📋 **Session & Handoff Logs** | Logs which AI model worked, what was done, and which files changed |
+| 🧬 **Auto DNA Generator** | Scans your project to auto-detect tech stack, frameworks, databases, tools, and key files |
+| 🚦 **Token-Light Onboarding** | Compact ~220-token briefing (`AI-Zip` shorthand) so any new AI resumes instantly |
+| 🔒 **Decision Locking & Frozen Zones** | Lock stack/architecture decisions and freeze finished files or folders (`freeze` / `unfreeze`) |
+| 📊 **Dependency-Aware Progress** | Milestones and tasks (`depends_on` gating) with % completion and auto-synced `.strand/STRAND.md` |
+| 🛡️ **Pre- & Post-Edit Drift Detection** | Blocks competing frameworks and runs `git_audit` on uncommitted changes |
+| 🔍 **Offline Smart Search** | Search decisions, tasks, guidelines, and sessions without a vector DB or API keys |
+| 🐳 **Docker Ready** | Run locally with `python -m strand` or in a container via `Dockerfile` |
 
 ---
 

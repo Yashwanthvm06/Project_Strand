@@ -378,9 +378,9 @@ class DriftDetector:
         events = data.get("drift_events", [])
         return events[-limit:]
 
-    def get_drift_summary(self) -> str:
+    def get_drift_summary(self, limit: int = 20) -> str:
         """Generate a human-readable drift detection summary."""
-        events = self.get_drift_log()
+        events = self.get_drift_log(limit=limit)
         if not events:
             return "## 🛡️ DRIFT DETECTION\n✅ No drift events detected. Project is on track."
 

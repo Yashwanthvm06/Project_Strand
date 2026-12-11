@@ -1,10 +1,13 @@
 """End-to-end integration tests for Strand DNA."""
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+
+import strand.server as srv
 
 from strand.decisions import DecisionLock
 from strand.dna import DNAGenerator
@@ -217,3 +220,37 @@ def test_strand_end_to_end():
 
 if __name__ == "__main__":
     test_strand_end_to_end()
+    # Also verify MCPServer tool + resource invocation
+    tmp_mcp = tempfile.mkdtemp(prefix="strand_mcp_")
+    try:
+        with open(os.path.join(tmp_mcp, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "mcp-e2e", "dependencies": {"react": "^18"}}, f)
+        srv.store = StrandStore(tmp_mcp)
+        srv.dna_gen = DNAGenerator(srv.store)
+        srv.decision_lock = DecisionLock(srv.store)
+        srv.onboarding_gate = OnboardingGate(srv.store)
+        srv.progress_tracker = ProgressTracker(srv.store)
+        srv.drift_detector = DriftDetector(srv.store)
+
+        async def _verify_mcp():
+            r = await srv.mcp.call_tool("strand_setup", {"project_name": "E2E"})
+            assert not r.is_error
+            assert not (await srv.mcp.call_tool("strand_dna", {"action": "approve"})).is_error
+            assert not (await srv.mcp.call_tool("strand_dna", {"action": "freeze", "value": "src/auth"})).is_error
+            assert not (await srv.mcp.call_tool("strand_decisions", {"action": "lock", "title": "PostgreSQL", "description": "Primary DB", "category": "database"})).is_error
+            assert not (await srv.mcp.call_tool("strand_progress", {"action": "add_milestone", "title": "M1", "tasks": "T1,T2"})).is_error
+            assert not (await srv.mcp.call_tool("strand_session", {"action": "start", "model_name": "gemini"})).is_error
+            assert not (await srv.mcp.call_tool("strand_session", {"action": "status"})).is_error
+            assert not (await srv.mcp.call_tool("strand_session", {"action": "handoff"})).is_error
+            assert not (await srv.mcp.call_tool("strand_session", {"action": "end", "summary": "Done"})).is_error
+            assert not (await srv.mcp.call_tool("strand_dna", {"action": "search", "value": "PostgreSQL"})).is_error
+            drift_r = await srv.mcp.call_tool("strand_check_drift", {"action_type": "dependency", "action_description": "add vue"})
+            assert "BLOCKED" in str(drift_r)
+            assert not (await srv.mcp.call_tool("strand_drift_log", {"limit": 5})).is_error
+            for uri in ["strand://project/dna", "strand://project/progress", "strand://project/decisions", "strand://project/sessions", "strand://project/onboarding"]:
+                await srv.mcp.read_resource(uri)
+
+        asyncio.run(_verify_mcp())
+        print("✅ All 7 MCP tools & 5 MCP resources verified end-to-end!")
+    finally:
+        shutil.rmtree(tmp_mcp, ignore_errors=True)
