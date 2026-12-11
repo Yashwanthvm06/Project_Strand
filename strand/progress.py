@@ -112,8 +112,9 @@ class ProgressTracker:
         milestone_id: str,
         title: str,
         notes: str = "",
+        depends_on: Optional[List[str]] = None,
     ) -> dict:
-        """Add a task to an existing milestone."""
+        """Add a task to an existing milestone with optional prerequisite task IDs."""
         data = self.store.read_progress()
         for ms in data["milestones"]:
             if ms["id"] == milestone_id:
@@ -122,6 +123,7 @@ class ProgressTracker:
                     "title": title,
                     "status": "not_started",
                     "order": len(ms["tasks"]) + 1,
+                    "depends_on": depends_on or [],
                     "completed_by": None,
                     "completed_at": None,
                     "started_at": None,
@@ -307,15 +309,25 @@ class ProgressTracker:
         )
 
     def _find_next_task(self, data: dict) -> Optional[dict]:
-        """Find the first not_started or in_progress task."""
+        """Find the first unblocked in_progress or not_started task."""
+        completed_ids = {
+            t["id"]
+            for ms in data["milestones"]
+            for t in ms["tasks"]
+            if t["status"] == "completed"
+        }
+
+        def _is_unblocked(task: dict) -> bool:
+            deps = task.get("depends_on", [])
+            return all(dep_id in completed_ids for dep_id in deps)
+
         for ms in data["milestones"]:
             if ms["status"] == "completed":
                 continue
-            # Prioritize in_progress tasks, then not_started
             for task in ms["tasks"]:
-                if task["status"] == "in_progress":
+                if task["status"] == "in_progress" and _is_unblocked(task):
                     return task
             for task in ms["tasks"]:
-                if task["status"] == "not_started":
+                if task["status"] == "not_started" and _is_unblocked(task):
                     return task
         return None

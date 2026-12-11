@@ -1,0 +1,8 @@
+.git
+.strand
+__pycache__
+*.pyc
+*.egg-info
+.venv
+venv
+test_strand.py

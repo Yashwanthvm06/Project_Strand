@@ -169,10 +169,45 @@ def test_strand_end_to_end():
         assert git_audit["allowed"] is False, "git_audit must block silent 'vue' addition"
         print(f"✅ Git-aware drift audit  |  Silent 'vue' edit in package.json: BLOCKED")
 
-        # 8. Next task
-        next_task = pt.get_next_task()
-        assert next_task is not None and next_task["title"] == "Seed data"
-        print(f'✅ Next task: "{next_task["title"]}"')
+        # 8. Frozen Zones, Task Dependencies, Markdown Sync & Offline Search
+        gen.freeze_path("src/auth")
+        frozen_check = drift.check_file_change("src/auth/login.ts", "rewrite auth")
+        assert frozen_check["allowed"] is False, "Editing a frozen path must be blocked"
+        assert os.path.exists(os.path.join(tmp, ".strand", "STRAND.md")), "STRAND.md must auto-sync"
+        hits = gen.search_memory("PostgreSQL")
+        assert len(hits) >= 1 and "Use PostgreSQL" in hits[0]["match"]
+
+        # Task dependency gating: mark ms1 done, then test blocked task in ms3 after ms2
+        pt.update_task(ms1["tasks"][2]["id"], "completed", completed_by="claude")
+        ms2 = pt.get_progress()["milestones"][1]
+        for t in ms2["tasks"]:
+            pt.update_task(t["id"], "completed", completed_by="claude")
+
+        ms3 = pt.add_milestone("API", "Build endpoints", [])
+        t_ready = pt.add_task(ms3["id"], "Write OpenAPI spec")
+        t_blocked = pt.add_task(ms3["id"], "Deploy API", depends_on=[t_ready["id"]])
+        # Even if we check next task, t_ready must come before t_blocked:
+        assert pt.get_next_task()["id"] == t_ready["id"]
+        # Reverse order: add a task blocked by t_ready BEFORE another unblocked task t_docs
+        t_blocked_first = pt.add_task(ms3["id"], "Release v1", depends_on=[t_ready["id"]])
+        t_docs = pt.add_task(ms3["id"], "Write docs")
+        pt.update_task(t_ready["id"], "completed", completed_by="claude")
+        assert pt.get_next_task()["id"] == t_blocked["id"]
+        # Now test skipping: add t_needs_docs BEFORE t_docs? Already added, so mark t_blocked done
+        # and add t_after_docs before t_final to verify t_final is picked when t_after_docs is blocked:
+        pt.update_task(t_blocked["id"], "completed", completed_by="claude")
+        pt.update_task(t_blocked_first["id"], "completed", completed_by="claude")
+        t_after_docs = pt.add_task(ms3["id"], "Publish", depends_on=[t_docs["id"]])
+        assert pt.get_next_task()["id"] == t_docs["id"]
+        # Mark t_docs in_progress -> t_docs is next; if we instead create ms4 with blocked first, unblocked second:
+        pt.update_task(t_docs["id"], "completed", completed_by="claude")
+        pt.update_task(t_after_docs["id"], "completed", completed_by="claude")
+        ms4 = pt.add_milestone("Polish", "Final checks", [])
+        t_dep = pt.add_task(ms4["id"], "Step 2 (blocked)", depends_on=["nonexistent_or_pending"])
+        t_free = pt.add_task(ms4["id"], "Step 1 (unblocked)")
+        assert pt.get_next_task()["id"] == t_free["id"]
+        assert t_dep["id"] != t_free["id"]
+        print("✅ Frozen zones, STRAND.md sync, offline search, and task dependencies verified")
 
         print("\n🧬 STRAND DNA — ALL ASSERTIONS PASSED!")
 

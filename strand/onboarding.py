@@ -89,6 +89,8 @@ class OnboardingGate:
             briefing.append(f"GUIDELINES: {'; '.join(dna['guidelines'])}")
         if dna.get("constraints"):
             briefing.append(f"CONSTRAINTS: {'; '.join(dna['constraints'])}")
+        if dna.get("frozen_paths"):
+            briefing.append(f"FROZEN[DO NOT EDIT]: {', '.join(dna['frozen_paths'])}")
 
         if sessions.get("sessions"):
             last = sessions["sessions"][-1]

@@ -155,7 +155,7 @@ def strand_dna(
     value: str = "",
     full: bool = False,
 ) -> str:
-    """Manage DNA: action=get|approve|update|add_guideline|add_constraint. section uses dot-path."""
+    """Manage DNA: action=get|approve|update|add_guideline|add_constraint|freeze|unfreeze|search."""
     if not store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
@@ -197,7 +197,27 @@ def strand_dna(
         dna_gen.add_constraint(value)
         return f"OK constraint added: {value}"
 
-    return "ERR: action must be get|approve|update|add_guideline|add_constraint"
+    if action == "freeze":
+        if not value:
+            return "ERR: Provide file/folder path in 'value'."
+        dna_gen.freeze_path(value)
+        return f"FROZEN: {value}"
+
+    if action == "unfreeze":
+        if not value:
+            return "ERR: Provide file/folder path in 'value'."
+        dna_gen.unfreeze_path(value)
+        return f"UNFROZEN: {value}"
+
+    if action == "search":
+        if not value:
+            return "ERR: Provide search query in 'value'."
+        hits = dna_gen.search_memory(value)
+        if not hits:
+            return "No matches found."
+        return "\n".join(f"[{h['type']}] {h['match']}" for h in hits)
+
+    return "ERR: action must be get|approve|update|add_guideline|add_constraint|freeze|unfreeze|search"
 
 
 @mcp.tool()
@@ -258,8 +278,9 @@ def strand_progress(
     status: str = "",
     completed_by: str = "",
     notes: str = "",
+    depends_on: str = "",
 ) -> str:
-    """Track progress: action=report|add_milestone|add_task|update_task. status=not_started|in_progress|completed|blocked."""
+    """Track progress: action=report|add_milestone|add_task|update_task. depends_on=comma-separated task IDs."""
     if not store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
@@ -278,7 +299,8 @@ def strand_progress(
         if not milestone_id or not title:
             return "ERR: Provide 'milestone_id' and 'title'."
         try:
-            task = progress_tracker.add_task(milestone_id, title, notes)
+            deps = [d.strip() for d in depends_on.split(",") if d.strip()] if depends_on else None
+            task = progress_tracker.add_task(milestone_id, title, notes, depends_on=deps)
             return f"OK task [{task['id']}] {task['title']}"
         except ValueError as e:
             return f"ERR: {e}"

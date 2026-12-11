@@ -112,6 +112,7 @@ class DNAGenerator:
             },
             "guidelines": dna.get("guidelines", []),
             "constraints": dna.get("constraints", []),
+            "frozen_paths": dna.get("frozen_paths", []),
         }
 
     def approve_dna(self) -> dict:
@@ -187,6 +188,61 @@ class DNAGenerator:
     def set_phase(self, phase: str) -> dict:
         """Set the current project phase."""
         return self.update_dna({"current_phase": phase})
+
+    def freeze_path(self, path: str) -> dict:
+        """Freeze a file or folder path so AIs cannot modify it without unlocking."""
+        dna = self.store.read_dna()
+        norm = path.replace("\\", "/").strip()
+        frozen = dna.setdefault("frozen_paths", [])
+        if norm and norm not in frozen:
+            frozen.append(norm)
+            self.store.write_dna(dna)
+        return dna
+
+    def unfreeze_path(self, path: str) -> dict:
+        """Unfreeze a previously frozen file or folder path."""
+        dna = self.store.read_dna()
+        norm = path.replace("\\", "/").strip()
+        frozen = dna.get("frozen_paths", [])
+        if norm in frozen:
+            dna["frozen_paths"] = [p for p in frozen if p != norm]
+            self.store.write_dna(dna)
+        return dna
+
+    def search_memory(self, query: str, limit: int = 8) -> list:
+        """
+        Lightweight offline search across decisions, tasks, guidelines,
+        constraints, and session history without needing a vector DB.
+        """
+        terms = [w.lower() for w in query.split() if len(w) > 1]
+        if not terms:
+            return []
+
+        candidates = []
+        dna = self.store.read_dna()
+        for g in dna.get("guidelines", []):
+            candidates.append(("guideline", g))
+        for c in dna.get("constraints", []):
+            candidates.append(("constraint", c))
+        for d in self.store.read_decisions().get("decisions", []):
+            tag = "LOCKED" if d.get("locked") else "open"
+            candidates.append(("decision", f"[{tag}][{d['category']}] {d['title']}: {d['description']}"))
+        for ms in self.store.read_progress().get("milestones", []):
+            for t in ms.get("tasks", []):
+                candidates.append(("task", f"[{t['status']}] {ms['title']} -> {t['title']} ({t['id']}) {t.get('notes','')}".strip()))
+        for s in self.store.read_sessions().get("sessions", []):
+            txt = f"[{s.get('model','?')}] {s.get('summary','')} {' '.join(s.get('work_done',[]))} {' '.join(s.get('files_modified',[]))}".strip()
+            candidates.append(("session", txt))
+
+        scored = []
+        for kind, text in candidates:
+            low = text.lower()
+            score = sum(1 for term in terms if term in low)
+            if score > 0:
+                scored.append((score, kind, text))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [{"type": k, "match": txt} for _, k, txt in scored[:limit]]
 
     def _deep_update(self, base: dict, updates: dict):
         """Recursively merge updates into the base dictionary."""

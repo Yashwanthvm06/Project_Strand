@@ -44,6 +44,21 @@ class DriftDetector:
             "blocks": [],
         }
 
+        # Check if path is in frozen_paths
+        norm_path = filepath.replace("\\", "/").lstrip("./")
+        for frozen in dna.get("frozen_paths", []):
+            norm_frozen = frozen.replace("\\", "/").lstrip("./").rstrip("/")
+            if norm_path == norm_frozen or norm_path.startswith(norm_frozen + "/"):
+                result["blocks"].append({
+                    "type": "frozen_path",
+                    "message": (
+                        f"🚫 BLOCKED: '{filepath}' is inside frozen zone '{frozen}'. "
+                        f"Unfreeze with user approval before editing."
+                    ),
+                })
+                result["allowed"] = False
+                break
+
         # Check against locked decisions
         violation_check = self.decisions.check_violation(
             f"Modifying {filepath}: {change_description}"
