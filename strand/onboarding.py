@@ -26,134 +26,86 @@ class OnboardingGate:
 
     def generate_onboarding(self) -> str:
         """
-        Generate the full onboarding briefing for a new AI session.
-        This is the most critical output of Strand — it's what prevents
-        context drift between different AI models.
+        Generate a concise, token-light onboarding briefing for a new AI session.
         """
         dna = self.store.read_dna()
         locked_decisions = self.decisions.get_locked_constraints()
-        progress_report = self.progress.get_progress_report()
+        progress_report = self.progress.get_progress_report(compact=True)
         sessions = self.store.read_sessions()
 
-        briefing = []
-
-        # ── Header ───────────────────────────────────────────────────
-        briefing.append("=" * 70)
-        briefing.append("🧬 STRAND DNA — MANDATORY PROJECT ONBOARDING")
-        briefing.append("=" * 70)
-        briefing.append("")
-        briefing.append("╔══════════════════════════════════════════════════════════════════╗")
-        briefing.append("║  ⚠️  READ THIS ENTIRELY BEFORE DOING ANY WORK                   ║")
-        briefing.append("║  You are CONTINUING work on an existing project.                ║")
-        briefing.append("║  Do NOT start fresh. Do NOT reinvent what's already built.      ║")
-        briefing.append("║  Do NOT change the architecture, stack, or approach unless      ║")
-        briefing.append("║  the user EXPLICITLY asks you to.                               ║")
-        briefing.append("╚══════════════════════════════════════════════════════════════════╝")
-        briefing.append("")
-
-        # ── Project Identity ─────────────────────────────────────────
-        briefing.append("## 📌 PROJECT IDENTITY")
-        briefing.append(f"- **Name:** {dna.get('project_name', 'Unknown')}")
-        briefing.append(f"- **Created:** {dna.get('created_at', 'Unknown')}")
-        briefing.append(f"- **Last Updated:** {dna.get('last_updated', 'Unknown')}")
-        briefing.append(f"- **AI Sessions So Far:** {dna.get('ai_sessions_count', 0)}")
-        briefing.append(f"- **DNA Approved by User:** {'✅ Yes' if dna.get('approved_by_user') else '❌ Not yet'}")
+        briefing = [
+            "# 🧬 STRAND ONBOARDING — READ BEFORE ACTING",
+            "Continue this existing project. Do NOT reinvent built work or change locked stack/architecture without explicit user approval.",
+            "",
+            "## 📌 IDENTITY",
+            f"- **Project:** {dna.get('project_name', 'Unknown')} | **Approved:** {'Yes' if dna.get('approved_by_user') else 'No'} | **Sessions:** {dna.get('ai_sessions_count', 0)}",
+        ]
         if dna.get("current_phase"):
-            briefing.append(f"- **Current Phase:** {dna['current_phase']}")
+            briefing.append(f"- **Phase:** {dna['current_phase']}")
         briefing.append("")
 
-        # ── Problem & Solution ───────────────────────────────────────
         if dna.get("problem_statement"):
-            briefing.append("## 🎯 PROBLEM STATEMENT")
-            briefing.append(dna["problem_statement"])
-            briefing.append("")
+            briefing.append(f"## 🎯 PROBLEM\n{dna['problem_statement']}\n")
 
         if dna.get("proposed_solution"):
-            briefing.append("## 💡 APPROVED SOLUTION APPROACH")
-            briefing.append(dna["proposed_solution"])
-            briefing.append("")
-            briefing.append("> ⚠️ Follow this approach. Do NOT propose a different solution")
-            briefing.append("> unless the user explicitly asks for alternatives.")
-            briefing.append("")
+            briefing.append(f"## 💡 APPROVED SOLUTION\n{dna['proposed_solution']}\n")
 
-        # ── Tech Stack ───────────────────────────────────────────────
         stack = dna.get("tech_stack", {})
-        briefing.append("## 🛠️ TECH STACK — DO NOT CHANGE")
-        if stack.get("languages"):
-            briefing.append(f"- **Languages:** {', '.join(stack['languages'])}")
-        if stack.get("frameworks"):
-            briefing.append(f"- **Frameworks:** {', '.join(stack['frameworks'])}")
-        if stack.get("databases"):
-            briefing.append(f"- **Databases:** {', '.join(stack['databases'])}")
-        if stack.get("tools"):
-            briefing.append(f"- **Tools:** {', '.join(stack['tools'])}")
-        if stack.get("package_managers"):
-            briefing.append(f"- **Package Managers:** {', '.join(stack['package_managers'])}")
-        briefing.append("")
-        briefing.append("> 🚫 Do NOT add new frameworks, switch databases, or introduce")
-        briefing.append("> alternative tools without explicit user permission.")
-        briefing.append("")
+        stack_parts = []
+        for label, key in [
+            ("Languages", "languages"),
+            ("Frameworks", "frameworks"),
+            ("Databases", "databases"),
+            ("Tools", "tools"),
+        ]:
+            if stack.get(key):
+                stack_parts.append(f"- **{label}:** {', '.join(stack[key])}")
+        if stack_parts:
+            briefing.append("## 🛠️ TECH STACK (DO NOT CHANGE)")
+            briefing.extend(stack_parts)
+            briefing.append("")
 
-        # ── Architecture ─────────────────────────────────────────────
         arch = dna.get("architecture", {})
         if arch.get("pattern") or arch.get("description"):
-            briefing.append("## 🏗️ ARCHITECTURE — DO NOT RESTRUCTURE")
+            briefing.append("## 🏗️ ARCHITECTURE")
             if arch.get("pattern"):
                 briefing.append(f"- **Pattern:** {arch['pattern']}")
             if arch.get("description"):
                 briefing.append(arch["description"])
             briefing.append("")
 
-        # ── Locked Decisions ─────────────────────────────────────────
         briefing.append(locked_decisions)
         briefing.append("")
-
-        # ── Progress ─────────────────────────────────────────────────
         briefing.append(progress_report)
         briefing.append("")
 
-        # ── Guidelines ───────────────────────────────────────────────
         if dna.get("guidelines"):
-            briefing.append("## 📏 PROJECT GUIDELINES — FOLLOW THESE")
-            for g in dna["guidelines"]:
-                briefing.append(f"- {g}")
+            briefing.append("## 📏 GUIDELINES")
+            briefing.extend([f"- {g}" for g in dna["guidelines"]])
             briefing.append("")
 
-        # ── Constraints ──────────────────────────────────────────────
         if dna.get("constraints"):
-            briefing.append("## 🚫 CONSTRAINTS — DO NOT VIOLATE")
-            for c in dna["constraints"]:
-                briefing.append(f"- {c}")
+            briefing.append("## 🚫 CONSTRAINTS")
+            briefing.extend([f"- {c}" for c in dna["constraints"]])
             briefing.append("")
 
-        # ── Previous Sessions ────────────────────────────────────────
         if sessions.get("sessions"):
-            briefing.append("## 📜 PREVIOUS AI SESSIONS (most recent last)")
-            for s in sessions["sessions"][-5:]:
+            briefing.append("## 📜 RECENT SESSIONS")
+            for s in sessions["sessions"][-2:]:
                 model = s.get("model", "Unknown")
-                started = s.get("started_at", "")[:16]  # Truncate to minutes
-                summary = s.get("summary", "No summary recorded")
-                briefing.append(f"- **[{model}]** {started}")
-                briefing.append(f"  {summary}")
-                if s.get("work_done"):
-                    for w in s["work_done"][:5]:
-                        briefing.append(f"  - ✅ {w}")
+                started = s.get("started_at", "")[:16]
+                summary = s.get("summary") or "In progress"
+                briefing.append(f"- **[{model}]** {started}: {summary}")
                 if s.get("files_modified"):
-                    briefing.append(f"  Files touched: {', '.join(s['files_modified'][:10])}")
+                    briefing.append(f"  Files: {', '.join(s['files_modified'][:8])}")
             briefing.append("")
 
-        # ── Footer ───────────────────────────────────────────────────
-        briefing.append("=" * 70)
-        briefing.append("🚦 ONBOARDING COMPLETE — You may now proceed.")
-        briefing.append("")
-        briefing.append("RULES OF ENGAGEMENT:")
-        briefing.append("1. Continue from where the last session left off")
-        briefing.append("2. Respect ALL locked decisions")
-        briefing.append("3. Follow the approved solution approach")
-        briefing.append("4. Use strand_progress(action='update_task') to mark progress as you work")
-        briefing.append("5. Use strand_session(action='end') before you finish to log your work")
-        briefing.append("6. Use strand_check_drift before making architectural changes")
-        briefing.append("=" * 70)
+        briefing.append(
+            "---\n**RULES:** Continue from next task | Respect locked decisions | "
+            "`strand_check_drift` before arch/dep changes | "
+            "`strand_progress(action='update_task')` as you work | "
+            "`strand_session(action='end')` when done."
+        )
 
         return "\n".join(briefing)
 

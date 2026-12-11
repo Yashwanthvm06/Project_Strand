@@ -32,23 +32,11 @@ from .drift import DriftDetector
 # ═══════════════════════════════════════════════════════════════════════
 
 INSTRUCTIONS = """
-You are connected to Strand DNA, a project governance and continuity server.
-Users should NEVER have to memorize or type tool names — handle Strand invisibly
-from natural English:
-
-1. START OF SESSION: Before reading or editing code, call
-   `strand_session(action="start", model_name="<your model>")` to load the
-   project's DNA, locked decisions, and current progress.
-2. NATURAL LANGUAGE MAPPING:
-   - "Start tracking / set up this project" -> `strand_setup`
-   - "Remember we chose X / don't change Y" -> `strand_decisions(action="lock", ...)`
-   - "Approve the plan / lock this stack" -> `strand_dna(action="approve")`
-   - "What's left / how far along are we?" -> `strand_progress(action="report")`
-   - "I'm switching AIs / save my progress" -> `strand_session(action="end", ...)` or `"handoff"`
-3. BEFORE ARCHITECTURE OR DEPENDENCY CHANGES: Call `strand_check_drift(...)` first.
-   If it returns BLOCKED, stop and ask the user before proceeding.
-4. AS YOU WORK: Update task progress with `strand_progress(action="update_task", ...)`
-   and log your session with `strand_session(action="end", ...)` before finishing.
+Strand DNA keeps project continuity across AI sessions. Handle it invisibly from plain English:
+- On session start: call `strand_session(action="start", model_name="<model>")`.
+- Map natural requests ("track project" -> `strand_setup`, "lock/don't change X" -> `strand_decisions`, "approve plan" -> `strand_dna`, "progress/next?" -> `strand_progress`, "switching AI/save" -> `strand_session`).
+- Before changing dependencies, key files, or architecture: call `strand_check_drift` and stop if BLOCKED.
+- Update tasks via `strand_progress` and call `strand_session(action="end")` when done.
 """.strip()
 
 mcp = MCPServer(
@@ -268,13 +256,14 @@ def strand_dna(
     action: str = "get",
     section: str = "",
     value: str = "",
+    full: bool = False,
 ) -> str:
     """
     Read, approve, or update the Project DNA, guidelines, and constraints.
 
     Args:
         action:
-            - "get": Return the full project DNA JSON.
+            - "get": Return a token-light DNA summary (set full=True for directory tree & all deps).
             - "approve": Mark the current DNA as approved by the user.
             - "update": Update a DNA field (set section & value).
               Sections: problem_statement, proposed_solution, architecture.pattern,
@@ -283,12 +272,14 @@ def strand_dna(
             - "add_constraint": Add a hard constraint no AI may violate (pass text in value).
         section: Dot-notation field path when action="update"
         value: Text or JSON string for update / add_guideline / add_constraint
+        full: For action="get", include full directory_structure and dependency lists
     """
     if not store.is_initialized():
         return "❌ Strand not initialized. Call strand_setup first."
 
     if action == "get":
-        return json.dumps(dna_gen.get_dna(), indent=2)
+        data = dna_gen.get_dna() if full else dna_gen.get_compact_dna()
+        return json.dumps(data, indent=2)
 
     if action == "approve":
         dna = dna_gen.approve_dna()
@@ -340,7 +331,7 @@ def strand_decisions(
     action: str = "list",
     title: str = "",
     description: str = "",
-    category: str = "other",
+    category: str = "",
     reason: str = "",
     decision_id: str = "",
     locked_only: bool = False,
@@ -366,7 +357,9 @@ def strand_decisions(
     if action == "lock":
         if not title or not description:
             return "❌ Both 'title' and 'description' are required to lock a decision."
-        dec = decision_lock.add_decision(title, description, category, locked=True, reason=reason)
+        dec = decision_lock.add_decision(
+            title, description, category or "other", locked=True, reason=reason
+        )
         return (
             f"🔒 Decision LOCKED\n"
             f"Title: {dec['title']}\n"
@@ -386,7 +379,7 @@ def strand_decisions(
 
     if action == "list":
         decisions = decision_lock.list_decisions(
-            category=category if category and category != "other" else None,
+            category=category if category else None,
             locked_only=locked_only,
         )
         if not decisions:

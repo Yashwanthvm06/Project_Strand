@@ -129,7 +129,7 @@ class DriftDetector:
             category="dependency", locked_only=True
         )
 
-        if stack_decisions or dep_decisions:
+        if stack_decisions or dep_decisions or dna.get("approved_by_user"):
             if action == "add":
                 result["warnings"].append({
                     "type": "new_dependency_while_locked",

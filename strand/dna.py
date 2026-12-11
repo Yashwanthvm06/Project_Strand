@@ -79,6 +79,41 @@ class DNAGenerator:
         """Get the current project DNA."""
         return self.store.read_dna()
 
+    def get_compact_dna(self) -> dict:
+        """
+        Return a token-light summary of the project DNA.
+        Omits the large directory_structure tree and replaces full dependency
+        lists with counts so big repos stay under ~300 tokens.
+        """
+        dna = self.store.read_dna()
+        stack = dna.get("tech_stack", {})
+        deps = stack.get("dependencies", {})
+        arch = dna.get("architecture", {})
+
+        return {
+            "project_name": dna.get("project_name", ""),
+            "approved_by_user": dna.get("approved_by_user", False),
+            "current_phase": dna.get("current_phase", ""),
+            "ai_sessions_count": dna.get("ai_sessions_count", 0),
+            "problem_statement": dna.get("problem_statement", ""),
+            "proposed_solution": dna.get("proposed_solution", ""),
+            "tech_stack": {
+                "languages": stack.get("languages", []),
+                "frameworks": stack.get("frameworks", []),
+                "databases": stack.get("databases", []),
+                "tools": stack.get("tools", []),
+                "package_managers": stack.get("package_managers", []),
+                "dependency_counts": {k: len(v) for k, v in deps.items()},
+            },
+            "architecture": {
+                "pattern": arch.get("pattern", ""),
+                "description": arch.get("description", ""),
+                "key_files": arch.get("key_files", []),
+            },
+            "guidelines": dna.get("guidelines", []),
+            "constraints": dna.get("constraints", []),
+        }
+
     def approve_dna(self) -> dict:
         """Mark the DNA as approved by the user. This locks the baseline."""
         dna = self.store.read_dna()

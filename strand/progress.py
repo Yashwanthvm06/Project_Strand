@@ -197,27 +197,28 @@ class ProgressTracker:
         data = self.store.read_progress()
         return self._find_next_task(data)
 
-    def get_progress_report(self) -> str:
+    def get_progress_report(self, compact: bool = False) -> str:
         """
         Generate a human-readable progress report with visual indicators.
-        This is included in AI onboarding briefings.
+
+        Args:
+            compact: When True, collapse completed milestones into a single line
+                     to keep onboarding token-light on large projects.
         """
         data = self.store.read_progress()
         pct = data.get("overall_progress", 0)
 
-        lines = ["## 📊 PROJECT PROGRESS"]
-        lines.append(f"**Overall Completion: {pct:.1f}%**")
-
-        # Visual progress bar (20 chars wide)
-        filled = int(pct / 5)
-        empty = 20 - filled
-        bar = "█" * filled + "░" * empty
-        lines.append(f"`[{bar}]` {pct:.1f}%")
-        lines.append("")
+        lines = [f"## 📊 PROGRESS: {pct:.1f}%"]
 
         if not data["milestones"]:
-            lines.append("_No milestones defined yet. Use strand_add_milestone to set up project tracking._")
+            lines.append("_No milestones defined yet._")
             return "\n".join(lines)
+
+        if not compact:
+            filled = int(pct / 5)
+            bar = "█" * filled + "░" * (20 - filled)
+            lines.append(f"`[{bar}]` {pct:.1f}%")
+            lines.append("")
 
         for i, ms in enumerate(data["milestones"], 1):
             status_icon = {
@@ -226,16 +227,20 @@ class ProgressTracker:
                 "completed": "✅",
             }.get(ms["status"], "⬜")
 
+            if compact and ms["status"] == "completed":
+                total = len(ms["tasks"])
+                lines.append(f"- {status_icon} **M{i}: {ms['title']}** ({total}/{total} done)")
+                continue
+
             lines.append(f"### {status_icon} Milestone {i}: {ms['title']}")
-            if ms.get("description"):
+            if ms.get("description") and not compact:
                 lines.append(f"_{ms['description']}_")
 
             if ms["tasks"]:
                 completed = sum(1 for t in ms["tasks"] if t["status"] == "completed")
                 total = len(ms["tasks"])
                 ms_pct = (completed / total * 100) if total > 0 else 0
-                lines.append(f"Tasks: {completed}/{total} completed ({ms_pct:.0f}%)")
-                lines.append("")
+                lines.append(f"Tasks: {completed}/{total} ({ms_pct:.0f}%)")
 
                 for task in ms["tasks"]:
                     task_icon = {
@@ -245,7 +250,7 @@ class ProgressTracker:
                         "blocked": "🚫",
                     }.get(task["status"], "⬜")
 
-                    by_str = f" _{task['completed_by']}_" if task.get("completed_by") else ""
+                    by_str = f" ({task['completed_by']})" if task.get("completed_by") else ""
                     lines.append(f"  {task_icon} {task['title']}{by_str}")
                     if task.get("notes"):
                         lines.append(f"     ↳ {task['notes']}")
