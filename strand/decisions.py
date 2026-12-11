@@ -119,14 +119,20 @@ class DecisionLock:
             decisions = [d for d in decisions if d["locked"]]
         return decisions
 
-    def get_locked_constraints(self) -> str:
+    def get_locked_constraints(self, compact: bool = False) -> str:
         """
         Generate a formatted string of all locked decisions.
         Used in AI onboarding to clearly communicate what cannot be changed.
         """
         locked = self.list_decisions(locked_only=True)
         if not locked:
-            return "## 🔒 LOCKED DECISIONS\nNo decisions locked yet."
+            return "LOCKS: none" if compact else "## 🔒 LOCKED DECISIONS\nNo decisions locked yet."
+
+        if compact:
+            lines = ["LOCKS[DO NOT CHANGE]:"]
+            for dec in locked:
+                lines.append(f"- [{dec['category']}] {dec['title']}: {dec['description']}")
+            return "\n".join(lines)
 
         lines = [
             "## 🔒 LOCKED DECISIONS — DO NOT MODIFY THESE",

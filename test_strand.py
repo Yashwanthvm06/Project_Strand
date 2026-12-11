@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 
 from strand.decisions import DecisionLock
@@ -115,13 +116,13 @@ def test_strand_end_to_end():
         assert len(prog["milestones"]) == 2
         print(f"✅ Progress tracked  |  Overall: {pct:.1f}%  |  Milestones: {len(prog['milestones'])}")
 
-        # 5. Onboarding gate
+        # 5. Onboarding gate ("AI-Zip" semantic compression)
         gate = OnboardingGate(store)
         sess = gate.start_session("claude")
         briefing = gate.generate_onboarding()
         assert "STRAND ONBOARDING" in briefing
         assert "Use PostgreSQL" in briefing
-        assert len(briefing) < 2500, f"Onboarding too verbose: {len(briefing)} chars"
+        assert len(briefing) < 1200, f"AI-Zip onboarding too verbose: {len(briefing)} chars"
         gate.end_session(
             sess["id"],
             "Set up database schema and ran migrations",
@@ -144,7 +145,31 @@ def test_strand_end_to_end():
             f"✅ Drift detection  |  react-query: safe  |  vue (competing): BLOCKED  |  GraphQL: BLOCKED"
         )
 
-        # 7. Next task
+        # 7. Git-aware post-edit drift audit
+        subprocess.run(["git", "init"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "add", "package.json"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=tmp, check=True, capture_output=True)
+
+        # Simulate an AI silently adding a competing framework ('vue') to package.json
+        with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "name": "my-test-app",
+                    "dependencies": {"next": "^14", "react": "^18", "react-dom": "^18", "vue": "^3"},
+                    "devDependencies": {"prisma": "^5", "@prisma/client": "^5", "typescript": "^5"},
+                },
+                f,
+                indent=2,
+            )
+        git_audit = drift.audit_git_changes()
+        assert git_audit["is_git_repo"] is True
+        assert "package.json" in git_audit["modified_files"]
+        assert git_audit["allowed"] is False, "git_audit must block silent 'vue' addition"
+        print(f"✅ Git-aware drift audit  |  Silent 'vue' edit in package.json: BLOCKED")
+
+        # 8. Next task
         next_task = pt.get_next_task()
         assert next_task is not None and next_task["title"] == "Seed data"
         print(f'✅ Next task: "{next_task["title"]}"')

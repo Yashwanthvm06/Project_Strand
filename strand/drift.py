@@ -5,6 +5,8 @@ Checks proposed changes against locked decisions, tech stack, and architecture.
 """
 
 import json
+import re
+import subprocess
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -250,6 +252,107 @@ class DriftDetector:
         severity = "critical" if result["blocks"] else "warning"
         self._log_drift_event("architecture_change", result, severity)
 
+        return result
+
+    # ── Git-Aware Drift Audit ────────────────────────────────────────
+
+    def audit_git_changes(self) -> dict:
+        """
+        Inspect uncommitted Git changes (working tree + staged) to catch drift
+        after edits happen — e.g. modified key/config files or newly added
+        competing dependencies in package.json / requirements.txt.
+        """
+        root = str(self.store.project_root)
+        result = {
+            "is_git_repo": False,
+            "allowed": True,
+            "modified_files": [],
+            "warnings": [],
+            "blocks": [],
+        }
+
+        try:
+            status_proc = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            result["warnings"].append({
+                "type": "git_unavailable",
+                "message": "⚠️ Git CLI not available for post-edit audit.",
+            })
+            return result
+
+        if status_proc.returncode != 0:
+            result["warnings"].append({
+                "type": "not_a_git_repo",
+                "message": "⚠️ Project is not a Git repository; skipping git_audit.",
+            })
+            return result
+
+        result["is_git_repo"] = True
+        changed_files = []
+        for line in status_proc.stdout.splitlines():
+            if len(line) > 3:
+                path = line[3:].strip().strip('"')
+                if " -> " in path:
+                    path = path.split(" -> ")[-1]
+                if not path.startswith(".strand"):
+                    changed_files.append(path)
+
+        result["modified_files"] = changed_files
+        if not changed_files:
+            return result
+
+        # Check modified files against key/config files & locked decisions
+        for filepath in changed_files:
+            fc = self.check_file_change(filepath, "git_audit uncommitted edit")
+            result["warnings"].extend(fc.get("warnings", []))
+            result["blocks"].extend(fc.get("blocks", []))
+
+        # Inspect added dependencies in package.json / requirements.txt
+        dep_files = [
+            f for f in changed_files
+            if Path(f).name in ("package.json", "requirements.txt")
+        ]
+        for dep_file in dep_files:
+            diff_proc = subprocess.run(
+                ["git", "diff", "HEAD", "--unified=0", "--", dep_file],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if diff_proc.returncode != 0:
+                continue
+
+            ecosystem = "node" if Path(dep_file).name == "package.json" else "python"
+            for diff_line in diff_proc.stdout.splitlines():
+                if not diff_line.startswith("+") or diff_line.startswith("+++"):
+                    continue
+                added = diff_line[1:].strip()
+                pkg_name = None
+                if ecosystem == "node":
+                    m = re.match(r'^"([^"]+)":\s*"', added)
+                    if m and m.group(1) not in ("name", "version", "description", "scripts"):
+                        pkg_name = m.group(1)
+                else:
+                    if added and not added.startswith("#"):
+                        pkg_name = re.split(r"[=<>~!\[ ]", added)[0].strip()
+
+                if pkg_name:
+                    dep_check = self.check_dependency_change("add", pkg_name, ecosystem)
+                    result["warnings"].extend(dep_check.get("warnings", []))
+                    result["blocks"].extend(dep_check.get("blocks", []))
+
+        if result["blocks"]:
+            result["allowed"] = False
+
+        severity = "critical" if result["blocks"] else ("warning" if result["warnings"] else "info")
+        self._log_drift_event("git_audit", result, severity)
         return result
 
     # ── Drift Log ────────────────────────────────────────────────────

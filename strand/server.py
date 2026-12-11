@@ -490,21 +490,23 @@ def strand_progress(
 
 @mcp.tool()
 def strand_check_drift(
-    action_description: str,
+    action_description: str = "",
     action_type: str = "general",
 ) -> str:
     """
-    Check if a planned change violates locked decisions, stack choices, or architecture.
-    Call this BEFORE adding dependencies, modifying key files, or changing architecture.
+    Check if a planned or uncommitted change violates locked decisions, stack, or architecture.
 
     Args:
-        action_description: What you plan to do (e.g. "add vue" or "switch REST to GraphQL")
-        action_type: file_change | dependency | architecture | general
+        action_description: What you plan to do (e.g. "add vue" or "switch REST to GraphQL").
+                            Optional when action_type="git_audit".
+        action_type: file_change | dependency | architecture | git_audit | general
     """
     if not store.is_initialized():
         return "❌ Strand not initialized. Call strand_setup first."
 
-    if action_type == "dependency":
+    if action_type == "git_audit":
+        result = drift_detector.audit_git_changes()
+    elif action_type == "dependency":
         parts = action_description.strip().split(maxsplit=1)
         act = parts[0] if parts else "add"
         package = parts[1] if len(parts) > 1 else action_description
