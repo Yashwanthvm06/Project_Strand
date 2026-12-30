@@ -214,6 +214,7 @@ class StrandStore:
             "constraints": [],
             "guidelines": [],
             "frozen_paths": [],
+            "locked_spans": [],
             "approved_by_user": False,
             "approved_at": None,
             "current_phase": "",

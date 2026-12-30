@@ -4,6 +4,8 @@ Forces every new AI session to fully understand the project context
 before it's allowed to make any changes. No shortcuts.
 """
 
+from pathlib import Path
+import json
 import uuid
 from datetime import datetime
 from typing import Optional
@@ -94,9 +96,28 @@ class OnboardingGate:
             briefing.append(f"CONSTRAINTS: {'; '.join(dna['constraints'])}")
         if dna.get("frozen_paths"):
             briefing.append(f"FROZEN[DO NOT EDIT]: {', '.join(dna['frozen_paths'])}")
+        if dna.get("locked_spans"):
+            spans = [f"{s['path']}:{s['symbol']}" for s in dna["locked_spans"]]
+            briefing.append(f"LOCKED_SPANS: {', '.join(spans)}")
 
-        if sessions.get("sessions"):
-            last = sessions["sessions"][-1]
+        # Load optional Global User DNA (~/.strand/global_dna.json)
+        global_path = Path.home() / ".strand" / "global_dna.json"
+        if global_path.exists():
+            try:
+                with open(global_path, "r", encoding="utf-8") as gf:
+                    g_rules = json.load(gf).get("rules", [])
+                if g_rules:
+                    briefing.append(f"GLOBAL: {'; '.join(g_rules)}")
+            except (IOError, json.JSONDecodeError):
+                pass
+
+        # Show the most recent PREVIOUS session (skip the newly-started empty one)
+        sess_list = sessions.get("sessions", [])
+        prev_sessions = [
+            s for s in sess_list[:-1]
+        ] if sess_list and sess_list[-1].get("ended_at") is None and not sess_list[-1].get("summary") else sess_list
+        if prev_sessions:
+            last = prev_sessions[-1]
             model = last.get("model", "Unknown")
             started = last.get("started_at", "")[:16]
             summary = last.get("summary") or "In progress"

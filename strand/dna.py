@@ -5,7 +5,11 @@ that defines your project's identity, stack, and architecture.
 """
 
 from datetime import datetime
+import hashlib
 import heapq
+import json
+from pathlib import Path
+import re
 from typing import Iterator, Optional, Tuple
 
 from .ports import StrandStorePort
@@ -123,6 +127,7 @@ class DNAGenerator:
             "guidelines": dna.get("guidelines", []),
             "constraints": dna.get("constraints", []),
             "frozen_paths": dna.get("frozen_paths", []),
+            "locked_spans": [f"{s['path']}:{s['symbol']}" for s in dna.get("locked_spans", [])],
         }
 
     def approve_dna(self) -> dict:
@@ -237,25 +242,139 @@ class DNAGenerator:
         for s in self.store.read_sessions().get("sessions", []):
             yield ("session", f"[{s.get('model','?')}] {s.get('summary','')} {' '.join(s.get('work_done',[]))} {' '.join(s.get('files_modified',[]))}".strip())
 
+    _SYNONYMS = {
+        "auth": ("login", "jwt", "oauth", "token", "session", "password"),
+        "login": ("auth", "jwt", "oauth", "signin", "session"),
+        "db": ("database", "sql", "postgres", "postgresql", "mysql", "sqlite", "prisma", "mongo"),
+        "database": ("db", "sql", "postgres", "postgresql", "prisma", "mongo"),
+        "ui": ("frontend", "react", "next", "vue", "tailwind", "css"),
+        "api": ("endpoint", "route", "rest", "graphql", "server"),
+        "test": ("pytest", "jest", "assert", "vitest", "spec"),
+    }
+
+    def add_global_rule(self, rule: str) -> list:
+        """Save a cross-project personal rule into ~/.strand/global_dna.json."""
+        rule = rule.strip()
+        if not rule:
+            raise ValueError("Global rule cannot be empty")
+        gdir = Path.home() / ".strand"
+        gdir.mkdir(parents=True, exist_ok=True)
+        gfile = gdir / "global_dna.json"
+        data = {"rules": []}
+        if gfile.exists():
+            try:
+                with open(gfile, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (IOError, json.JSONDecodeError):
+                data = {"rules": []}
+        rules = data.setdefault("rules", [])
+        if rule not in rules:
+            rules.append(rule)
+            with open(gfile, "w", encoding="utf-8") as f:
+                json.dump(data, f, separators=(",", ":"), ensure_ascii=False)
+        return rules
+
+    def _extract_span_text(self, filepath: Path, symbol: str) -> str:
+        """Extract a Python/JS/TS function or line-range (e.g. '10-30') for SHA-256 locking."""
+        content = filepath.read_text(encoding="utf-8")
+        lines = content.splitlines()
+        if "-" in symbol and all(p.isdigit() for p in symbol.split("-", 1)):
+            start, end = (int(p) for p in symbol.split("-", 1))
+            return "\n".join(lines[max(0, start - 1):min(len(lines), end)])
+
+        # Symbol match (def symbol / function symbol / class symbol)
+        pattern = re.compile(rf"^\s*(?:async\s+)?(?:def|class|function|export\s+function)\s+{re.escape(symbol)}\b")
+        for idx, line in enumerate(lines):
+            if pattern.match(line):
+                base_indent = len(line) - len(line.lstrip())
+                block = [line]
+                for nxt in lines[idx + 1:]:
+                    if nxt.strip() == "":
+                        block.append(nxt)
+                        continue
+                    if (len(nxt) - len(nxt.lstrip())) <= base_indent and not nxt.lstrip().startswith(("}", ")")):
+                        break
+                    block.append(nxt)
+                return "\n".join(block)
+        raise ValueError(f"Symbol or range '{symbol}' not found in {filepath.name}")
+
+    def lock_span(self, spec: str) -> dict:
+        """Lock a specific function or line range ('path/file.py:func_name') via SHA-256."""
+        if ":" not in spec:
+            raise ValueError("Span spec must be 'filepath:symbol_or_start-end'")
+        rel_path, symbol = spec.rsplit(":", 1)
+        rel_path = rel_path.replace("\\", "/").strip()
+        symbol = symbol.strip()
+        if not rel_path or "\x00" in rel_path or ".." in rel_path.split("/") or not symbol:
+            raise ValueError("Invalid span path or symbol")
+        target = self.store.project_root / rel_path
+        if not target.is_file():
+            raise ValueError(f"File not found: {rel_path}")
+        snippet = self._extract_span_text(target, symbol)
+        digest = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
+
+        dna = self.store.read_dna()
+        spans = dna.setdefault("locked_spans", [])
+        spans[:] = [s for s in spans if not (s["path"] == rel_path and s["symbol"] == symbol)]
+        entry = {"path": rel_path, "symbol": symbol, "sha256": digest}
+        spans.append(entry)
+        self.store.write_dna(dna)
+        return entry
+
+    def unlock_span(self, spec: str) -> dict:
+        """Unlock a previously locked code span ('filepath:symbol')."""
+        if ":" not in spec:
+            raise ValueError("Span spec must be 'filepath:symbol'")
+        rel_path, symbol = (p.strip() for p in spec.rsplit(":", 1))
+        rel_path = rel_path.replace("\\", "/")
+        dna = self.store.read_dna()
+        dna["locked_spans"] = [
+            s for s in dna.get("locked_spans", [])
+            if not (s["path"] == rel_path and s["symbol"] == symbol)
+        ]
+        self.store.write_dna(dna)
+        return dna
+
+    def write_client_rules(self) -> list:
+        """Append a 2-line Strand onboarding rule to CLAUDE.md and .cursorrules if missing."""
+        snippet = (
+            "\n<!-- strand-dna -->\n"
+            "Before editing code, call `strand_session(action='start')`. "
+            "Run `strand_check_drift(action_type='git_audit')` before finishing.\n"
+        )
+        updated = []
+        for fname in ("CLAUDE.md", ".cursorrules"):
+            fpath = self.store.project_root / fname
+            existing = fpath.read_text(encoding="utf-8") if fpath.exists() else ""
+            if "strand_session(action='start')" not in existing:
+                fpath.write_text(existing.rstrip() + snippet if existing else snippet.lstrip(), encoding="utf-8")
+                updated.append(fname)
+        return updated
+
     def search_memory(self, query: str, limit: int = 8) -> list:
         """
-        Zero-dependency streaming search across decisions, tasks, guidelines,
-        constraints, and session history using bounded top-k selection.
+        Zero-dependency streaming search with dev-synonym expansion and
+        bounded top-k selection (heapq.nlargest).
         """
-        terms = tuple(w.lower() for w in query.split() if len(w) > 1)
-        if not terms:
+        base_terms = tuple(w.lower() for w in query.split() if len(w) > 1)
+        if not base_terms:
             return []
 
+        expanded = []
+        for t in base_terms:
+            expanded.append((t, 2))
+            for syn in self._SYNONYMS.get(t, ()):
+                expanded.append((syn, 1))
+
         limit = max(1, min(limit, 50))
-        top = heapq.nlargest(
-            limit,
-            (
-                (sum(1 for term in terms if term in text.lower()), idx, kind, text)
-                for idx, (kind, text) in enumerate(self._iter_searchable_items())
-                if any(term in text.lower() for term in terms)
-            ),
-            key=lambda x: (x[0], -x[1]),
-        )
+        scored_iter = []
+        for idx, (kind, text) in enumerate(self._iter_searchable_items()):
+            low = text.lower()
+            score = sum(weight for term, weight in expanded if term in low)
+            if score > 0:
+                scored_iter.append((score, -idx, kind, text))
+
+        top = heapq.nlargest(limit, scored_iter)
         return [{"type": k, "match": txt} for _, _, k, txt in top]
 
     def _deep_update(self, base: dict, updates: dict):

@@ -100,8 +100,9 @@ def strand_setup(
     problem_statement: str = "",
     proposed_solution: str = "",
     rescan: bool = False,
+    auto_rules: bool = False,
 ) -> str:
-    """Initialize Strand DNA or rescan stack/structure (rescan=True preserves user notes)."""
+    """Initialize Strand DNA or rescan stack/structure (auto_rules=True adds CLAUDE.md/.cursorrules)."""
     if rescan:
         if not _c.store.is_initialized():
             return "ERR: Not initialized. Run strand_setup(rescan=False) first."
@@ -115,6 +116,7 @@ def strand_setup(
 
     _c.store.initialize()
     dna = _c.dna.generate_dna(project_name, problem_statement, proposed_solution)
+    rules_written = _c.dna.write_client_rules() if auto_rules else []
     ts = dna["tech_stack"]
     return _compact_json(
         {
@@ -124,6 +126,7 @@ def strand_setup(
             "fw": ts["frameworks"],
             "db": ts["databases"],
             "tools": ts["tools"],
+            "rules_written": rules_written,
         }
     )
 
@@ -250,18 +253,36 @@ def strand_dna(
 
     if action == "freeze":
         if not value:
-            return "ERR: Provide file/folder path in 'value'."
+            return "ERR: Provide file/folder path or 'file.py:func' span in 'value'."
         try:
+            if ":" in value and not (len(value) > 1 and value[1] == ":"):
+                entry = _c.dna.lock_span(value)
+                return f"LOCKED_SPAN: {entry['path']}:{entry['symbol']} ({entry['sha256'][:12]})"
             _c.dna.freeze_path(value)
+            return f"FROZEN: {value}"
         except ValueError as e:
             return f"ERR: {e}"
-        return f"FROZEN: {value}"
 
     if action == "unfreeze":
         if not value:
-            return "ERR: Provide file/folder path in 'value'."
-        _c.dna.unfreeze_path(value)
-        return f"UNFROZEN: {value}"
+            return "ERR: Provide file/folder path or 'file.py:func' span in 'value'."
+        try:
+            if ":" in value and not (len(value) > 1 and value[1] == ":"):
+                _c.dna.unlock_span(value)
+                return f"UNLOCKED_SPAN: {value}"
+            _c.dna.unfreeze_path(value)
+            return f"UNFROZEN: {value}"
+        except ValueError as e:
+            return f"ERR: {e}"
+
+    if action == "global_rule":
+        if not value:
+            return "ERR: Provide rule text in 'value'."
+        try:
+            rules = _c.dna.add_global_rule(value)
+            return f"OK global rule saved ({len(rules)} total)."
+        except ValueError as e:
+            return f"ERR: {e}"
 
     if action == "search":
         if not value:
@@ -271,7 +292,7 @@ def strand_dna(
             return "No matches found."
         return "\n".join(f"[{h['type']}] {h['match']}" for h in hits)
 
-    return "ERR: action must be get|approve|update|add_guideline|add_constraint|freeze|unfreeze|search"
+    return "ERR: action must be get|approve|update|add_guideline|add_constraint|freeze|unfreeze|global_rule|search"
 
 
 @mcp.tool()
@@ -457,6 +478,24 @@ def resource_onboarding() -> str:
     if not _c.store.is_initialized():
         return "not_initialized"
     return _c.onboarding.generate_onboarding()
+
+
+@mcp.prompt()
+def onboard(model_name: str = "assistant") -> str:
+    """Mandatory project onboarding prompt for a new AI session."""
+    return (
+        f"Call `strand_session(action='start', model_name='{model_name}')` immediately, "
+        f"read the returned DNA, locked decisions, frozen paths/spans, and continue from NEXT."
+    )
+
+
+@mcp.prompt()
+def handoff() -> str:
+    """Save progress and generate a handoff summary before switching AI models."""
+    return (
+        "Call `strand_check_drift(action_type='git_audit')`, update completed tasks via "
+        "`strand_progress`, then call `strand_session(action='end', ...)` and `action='handoff'`."
+    )
 
 
 def main():

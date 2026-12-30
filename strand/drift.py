@@ -4,6 +4,7 @@ Detects when an AI is about to deviate from the approved project approach.
 Checks proposed changes against locked decisions, tech stack, and architecture.
 """
 
+import hashlib
 import json
 import re
 import subprocess
@@ -366,11 +367,56 @@ class DriftDetector:
                     result["warnings"].extend(dep_check.get("warnings", []))
                     result["blocks"].extend(dep_check.get("blocks", []))
 
+        # Verify any SHA-256 locked code spans (even inside non-frozen files)
+        span_check = self.check_span_locks()
+        result["blocks"].extend(span_check.get("blocks", []))
+        result["warnings"].extend(span_check.get("warnings", []))
+
         if result["blocks"]:
             result["allowed"] = False
 
         severity = "critical" if result["blocks"] else ("warning" if result["warnings"] else "info")
         self._log_drift_event("git_audit", result, severity)
+        return result
+
+    def check_span_locks(self) -> dict:
+        """Verify SHA-256 hashes of all locked functions/spans in the project."""
+        from .dna import DNAGenerator
+
+        dna = self.store.read_dna()
+        spans = dna.get("locked_spans", [])
+        result = {"allowed": True, "warnings": [], "blocks": []}
+        if not spans:
+            return result
+
+        gen = DNAGenerator(self.store)
+        for span in spans:
+            fpath = self.store.project_root / span["path"]
+            if not fpath.is_file():
+                result["blocks"].append({
+                    "type": "locked_span_missing",
+                    "message": f"🚫 BLOCKED: File '{span['path']}' containing locked span '{span['symbol']}' is missing.",
+                })
+                continue
+            try:
+                snippet = gen._extract_span_text(fpath, span["symbol"])
+                digest = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
+                if digest != span["sha256"]:
+                    result["blocks"].append({
+                        "type": "locked_span_modified",
+                        "message": (
+                            f"🚫 BLOCKED: Locked span '{span['path']}:{span['symbol']}' "
+                            f"was modified (SHA-256 mismatch)."
+                        ),
+                    })
+            except ValueError:
+                result["blocks"].append({
+                    "type": "locked_span_deleted",
+                    "message": f"🚫 BLOCKED: Locked span '{span['path']}:{span['symbol']}' was deleted or renamed.",
+                })
+
+        if result["blocks"]:
+            result["allowed"] = False
         return result
 
     # ── Drift Log ────────────────────────────────────────────────────

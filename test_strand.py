@@ -119,7 +119,7 @@ def test_strand_end_to_end():
         assert len(prog["milestones"]) == 2
         print(f"✅ Progress tracked  |  Overall: {pct:.1f}%  |  Milestones: {len(prog['milestones'])}")
 
-        # 5. Onboarding gate ("AI-Zip" semantic compression)
+        # 5. Onboarding gate ("AI-Zip" semantic compression + LAST previous session check)
         gate = OnboardingGate(store)
         sess = gate.start_session("claude")
         briefing = gate.generate_onboarding()
@@ -132,7 +132,11 @@ def test_strand_end_to_end():
             ["Created prisma schema", "Ran migrations"],
             ["prisma/schema.prisma"],
         )
-        print(f"✅ Onboarding generated  |  Session: {sess['id']}  |  Briefing: {len(briefing)} chars")
+        # Start a 2nd session and verify LAST shows session 1's summary (not 'In progress')
+        gate.start_session("gemini")
+        briefing2 = gate.generate_onboarding()
+        assert "Set up database schema and ran migrations" in briefing2, "LAST must show previous session summary"
+        print(f"✅ Onboarding generated  |  Session: {sess['id']}  |  Briefing: {len(briefing)} chars  |  LAST bug fixed")
 
         # 6. Drift detection
         drift = DriftDetector(store)
@@ -179,6 +183,21 @@ def test_strand_end_to_end():
         assert os.path.exists(os.path.join(tmp, ".strand", "STRAND.md")), "STRAND.md must auto-sync"
         hits = gen.search_memory("PostgreSQL")
         assert len(hits) >= 1 and "Use PostgreSQL" in hits[0]["match"]
+        syn_hits = gen.search_memory("db")
+        assert len(syn_hits) >= 1 and "Use PostgreSQL" in syn_hits[0]["match"], "Synonym search 'db' must find PostgreSQL"
+
+        # SHA-256 function/span lock + auto-rules check
+        auth_file = os.path.join(tmp, "auth.py")
+        with open(auth_file, "w", encoding="utf-8") as f:
+            f.write("def login(user):\n    return user == 'admin'\n\ndef helper():\n    return 1\n")
+        gen.lock_span("auth.py:login")
+        assert drift.check_span_locks()["allowed"] is True
+        with open(auth_file, "w", encoding="utf-8") as f:
+            f.write("def login(user):\n    return True  # bypassed!\n\ndef helper():\n    return 1\n")
+        span_res = drift.check_span_locks()
+        assert span_res["allowed"] is False, "Modifying a SHA-256 locked function must be blocked"
+        rules_created = gen.write_client_rules()
+        assert "CLAUDE.md" in rules_created and ".cursorrules" in rules_created
 
         # Task dependency gating: mark ms1 done, then test blocked task in ms3 after ms2
         pt.update_task(ms1["tasks"][2]["id"], "completed", completed_by="claude")
@@ -244,6 +263,8 @@ if __name__ == "__main__":
             assert not (await srv.mcp.call_tool("strand_drift_log", {"limit": 5})).is_error
             for uri in ["strand://project/dna", "strand://project/progress", "strand://project/decisions", "strand://project/sessions", "strand://project/onboarding"]:
                 await srv.mcp.read_resource(uri)
+            prompts = await srv.mcp.list_prompts()
+            assert {p.name for p in prompts} >= {"onboard", "handoff"}
 
         asyncio.run(_verify_mcp())
         print("✅ All 7 MCP tools & 5 MCP resources verified end-to-end!")
