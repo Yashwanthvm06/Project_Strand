@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Yashwanthvm06/strand-dna",
+  "description": "Local MCP server that locks stack decisions, freezes code spans, and hands off AI coding context in ~220 tokens.",
+  "repository": {
+    "url": "https://github.com/Yashwanthvm06/Project_Strand",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "strand-dna",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "STRAND_PROJECT_ROOT",
+          "description": "Path to your project repository root (defaults to current working directory).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

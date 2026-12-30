@@ -30,16 +30,16 @@ classifiers = [
 ]
 
 dependencies = [
-    "mcp[cli]>=1.0.0",
+    "mcp>=1.0.0",
 ]
 
 [project.scripts]
 strand-dna = "strand.server:main"
 
 [project.urls]
-Homepage = "https://github.com/yashwanthvm06/strand-dna"
-Repository = "https://github.com/yashwanthvm06/strand-dna"
-Issues = "https://github.com/yashwanthvm06/strand-dna/issues"
+Homepage = "https://github.com/Yashwanthvm06/Project_Strand"
+Repository = "https://github.com/Yashwanthvm06/Project_Strand"
+Issues = "https://github.com/Yashwanthvm06/Project_Strand/issues"
 
 [tool.setuptools.packages.find]
 include = ["strand*"]

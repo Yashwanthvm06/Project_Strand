@@ -2,12 +2,15 @@
 🧬 Strand DNA — MCP Server (Token-Optimized)
 """
 
+import argparse
 from datetime import datetime
 import json
 import os
 import sys
 
 from mcp.server.mcpserver import MCPServer
+
+from . import __version__
 
 from .store import StrandStore
 from .dna import DNAGenerator
@@ -28,7 +31,7 @@ mcp = MCPServer("strand-dna", instructions=INSTRUCTIONS)
 
 PROJECT_ROOT = os.environ.get(
     "STRAND_PROJECT_ROOT",
-    sys.argv[1] if len(sys.argv) > 1 else os.getcwd(),
+    sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.getcwd(),
 )
 
 class _Container:
@@ -511,6 +514,31 @@ def handoff() -> str:
 
 def main():
     """Run the Strand DNA MCP server via stdio transport."""
+    parser = argparse.ArgumentParser(
+        prog="strand-dna",
+        description="Strand DNA — Local MCP server for AI project continuity and drift blocking.",
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Optional project root directory (defaults to STRAND_PROJECT_ROOT or CWD).",
+    )
+    parser.add_argument(
+        "--project-root",
+        dest="project_root",
+        default=None,
+        help="Explicit project root directory.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    args = parser.parse_args()
+    target_root = args.project_root or args.path or os.environ.get("STRAND_PROJECT_ROOT")
+    if target_root:
+        set_project_root(target_root)
     mcp.run(transport="stdio")
 
 
