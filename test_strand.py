@@ -182,9 +182,9 @@ def test_strand_end_to_end():
         assert frozen_check["allowed"] is False, "Editing a frozen path must be blocked"
         assert os.path.exists(os.path.join(tmp, ".strand", "STRAND.md")), "STRAND.md must auto-sync"
         hits = gen.search_memory("PostgreSQL")
-        assert len(hits) >= 1 and "Use PostgreSQL" in hits[0]["match"]
+        assert len(hits) >= 1 and any("Use PostgreSQL" in h["match"] for h in hits)
         syn_hits = gen.search_memory("db")
-        assert len(syn_hits) >= 1 and "Use PostgreSQL" in syn_hits[0]["match"], "Synonym search 'db' must find PostgreSQL"
+        assert len(syn_hits) >= 1 and any("Use PostgreSQL" in h["match"] for h in syn_hits), "Synonym search 'db' must find PostgreSQL"
 
         # SHA-256 function/span lock + auto-rules check
         auth_file = os.path.join(tmp, "auth.py")
@@ -196,6 +196,22 @@ def test_strand_end_to_end():
             f.write("def login(user):\n    return True  # bypassed!\n\ndef helper():\n    return 1\n")
         span_res = drift.check_span_locks()
         assert span_res["allowed"] is False, "Modifying a SHA-256 locked function must be blocked"
+        pre_edit_span = drift.check_file_change("auth.py", "silent tamper")
+        assert pre_edit_span["allowed"] is False, "file_change must also block tampered locked spans"
+
+        # Absolute path rejection + TS export async function span locking
+        for bad_path in ("/etc/passwd", "C:/Windows/win.ini", "../escape"):
+            try:
+                gen.freeze_path(bad_path)
+                raise AssertionError(f"Should reject {bad_path}")
+            except ValueError:
+                pass
+        ts_file = os.path.join(tmp, "session.ts")
+        with open(ts_file, "w", encoding="utf-8") as f:
+            f.write("export async function validateSession(id: string) {\n  return id.length > 0;\n}\n")
+        gen.lock_span("session.ts:validateSession")
+        assert drift.check_span_locks(target_path="session.ts")["allowed"] is True
+
         rules_created = gen.write_client_rules()
         assert "CLAUDE.md" in rules_created and ".cursorrules" in rules_created
 
@@ -251,7 +267,11 @@ if __name__ == "__main__":
             assert not r.is_error
             assert not (await srv.mcp.call_tool("strand_dna", {"action": "approve"})).is_error
             assert not (await srv.mcp.call_tool("strand_dna", {"action": "freeze", "value": "src/auth"})).is_error
-            assert not (await srv.mcp.call_tool("strand_decisions", {"action": "lock", "title": "PostgreSQL", "description": "Primary DB", "category": "database"})).is_error
+            dec_r = await srv.mcp.call_tool("strand_decisions", {"action": "lock", "title": "PostgreSQL", "description": "Primary DB", "category": "database"})
+            assert not dec_r.is_error
+            dec_id = str(dec_r).split("[")[2].split("]")[0]
+            unlock_blocked = await srv.mcp.call_tool("strand_decisions", {"action": "unlock", "decision_id": dec_id})
+            assert "ERR:" in str(unlock_blocked), "Unlock without confirm_user_approved=True must fail"
             assert not (await srv.mcp.call_tool("strand_progress", {"action": "add_milestone", "title": "M1", "tasks": "T1,T2"})).is_error
             assert not (await srv.mcp.call_tool("strand_session", {"action": "start", "model_name": "gemini"})).is_error
             assert not (await srv.mcp.call_tool("strand_session", {"action": "status"})).is_error

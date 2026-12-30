@@ -205,9 +205,16 @@ class DNAGenerator:
         return self.update_dna({"current_phase": phase})
 
     def freeze_path(self, path: str) -> dict:
-        """Freeze a file or folder path so AIs cannot modify it without unlocking."""
+        """Freeze a relative file or folder path inside project_root."""
         norm = path.replace("\\", "/").strip()
-        if not norm or "\x00" in norm or ".." in norm.split("/"):
+        if (
+            not norm
+            or "\x00" in norm
+            or norm.startswith("/")
+            or ".." in norm.split("/")
+            or Path(norm).is_absolute()
+            or (len(norm) > 1 and norm[1] == ":")
+        ):
             raise ValueError("Invalid path for freeze_path")
         dna = self.store.read_dna()
         frozen = dna.setdefault("frozen_paths", [])
@@ -229,6 +236,15 @@ class DNAGenerator:
     def _iter_searchable_items(self) -> Iterator[Tuple[str, str]]:
         """Stream searchable records without materializing all items in RAM."""
         dna = self.store.read_dna()
+        if dna.get("proposed_solution"):
+            yield ("solution", dna["proposed_solution"])
+        arch_pat = dna.get("architecture", {}).get("pattern", "")
+        if arch_pat:
+            yield ("architecture", arch_pat)
+        stack = dna.get("tech_stack", {})
+        stack_items = stack.get("languages", []) + stack.get("frameworks", []) + stack.get("databases", [])
+        if stack_items:
+            yield ("stack", ", ".join(stack_items))
         for g in dna.get("guidelines", []):
             yield ("guideline", g)
         for c in dna.get("constraints", []):
@@ -245,8 +261,8 @@ class DNAGenerator:
     _SYNONYMS = {
         "auth": ("login", "jwt", "oauth", "token", "session", "password"),
         "login": ("auth", "jwt", "oauth", "signin", "session"),
-        "db": ("database", "sql", "postgres", "postgresql", "mysql", "sqlite", "prisma", "mongo"),
-        "database": ("db", "sql", "postgres", "postgresql", "prisma", "mongo"),
+        "db": ("database", "sql", "postgres", "postgresql", "mysql", "sqlite", "prisma", "mongo", "redis", "ioredis", "cache", "nosql"),
+        "database": ("db", "sql", "postgres", "postgresql", "prisma", "mongo", "redis", "ioredis", "sqlite"),
         "ui": ("frontend", "react", "next", "vue", "tailwind", "css"),
         "api": ("endpoint", "route", "rest", "graphql", "server"),
         "test": ("pytest", "jest", "assert", "vitest", "spec"),
@@ -282,8 +298,10 @@ class DNAGenerator:
             start, end = (int(p) for p in symbol.split("-", 1))
             return "\n".join(lines[max(0, start - 1):min(len(lines), end)])
 
-        # Symbol match (def symbol / function symbol / class symbol)
-        pattern = re.compile(rf"^\s*(?:async\s+)?(?:def|class|function|export\s+function)\s+{re.escape(symbol)}\b")
+        # Symbol match (Python def/class, JS/TS export async function / const arrow)
+        pattern = re.compile(
+            rf"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:(?:def|class|function)\s+{re.escape(symbol)}\b|(?:const|let)\s+{re.escape(symbol)}\s*=)"
+        )
         for idx, line in enumerate(lines):
             if pattern.match(line):
                 base_indent = len(line) - len(line.lstrip())

@@ -162,7 +162,7 @@ def strand_session(
         return (
             f"PROJECT:{dna.get('project_name', 'Unknown')} | "
             f"PROGRESS:{pct:.1f}% ({completed_ms}/{total_ms} ms) | "
-            f"PHASE:{dna.get('current_phase') or 'unset'} | "
+            f"PHASE:{dna.get('current_phase') or 'active'} | "
             f"LOCKS:{locked_count}/{total_decisions} | "
             f"SESSIONS:{dna.get('ai_sessions_count', 0)} | "
             f"APPROVED:{'Yes' if dna.get('approved_by_user') else 'No'} | "
@@ -186,11 +186,19 @@ def strand_session(
     if action == "handoff":
         dna = _c.dna.get_dna()
         parts = [f"HANDOFF: {dna.get('project_name', 'Unknown')}"]
-        last = _c.onboarding.get_last_session()
-        if last:
+        sess_list = _c.store.read_sessions().get("sessions", [])
+        prev = [
+            s for s in sess_list[:-1]
+        ] if sess_list and sess_list[-1].get("ended_at") is None and not sess_list[-1].get("summary") else sess_list
+        if prev:
+            last = prev[-1]
             parts.append(f"LAST:[{last.get('model','?')}] {last.get('summary','')}")
             if last.get("files_modified"):
                 parts.append(f"FILES:{','.join(last['files_modified'][:8])}")
+        if dna.get("frozen_paths"):
+            parts.append(f"FROZEN:{','.join(dna['frozen_paths'])}")
+        if dna.get("locked_spans"):
+            parts.append(f"SPANS:{','.join(s['path'] + ':' + s['symbol'] for s in dna['locked_spans'])}")
         parts.append(_c.progress.get_progress_report(compact=True))
         parts.append(_c.decisions.get_locked_constraints(compact=True))
         if dna.get("guidelines"):
@@ -304,8 +312,9 @@ def strand_decisions(
     reason: str = "",
     decision_id: str = "",
     locked_only: bool = False,
+    confirm_user_approved: bool = False,
 ) -> str:
-    """Manage locked decisions: action=list|lock|unlock. category=stack|architecture|pattern|dependency|structure|workflow|convention|api|database|other."""
+    """Manage locked decisions: action=list|lock|unlock. unlock requires confirm_user_approved=True."""
     if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
@@ -320,6 +329,8 @@ def strand_decisions(
     if action == "unlock":
         if not decision_id:
             return "ERR: Provide 'decision_id'."
+        if not confirm_user_approved:
+            return "ERR: Unlocking requires explicit user approval (set confirm_user_approved=True)."
         try:
             dec = _c.decisions.unlock_decision(decision_id)
             return f"UNLOCKED [{dec['id']}] {dec['title']}"
@@ -413,7 +424,7 @@ def strand_check_drift(
         parts = action_description.strip().split(maxsplit=1)
         act = parts[0] if parts else "add"
         package = parts[1] if len(parts) > 1 else action_description
-        result = _c.drift.check_dependency_change(act, package)
+        result = _c.drift.check_dependency_change(act, package, ecosystem=None)
     elif action_type == "architecture":
         result = _c.drift.check_architecture_change("modification", action_description)
     elif action_type == "file_change":

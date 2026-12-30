@@ -162,6 +162,12 @@ class DecisionLock:
 
         return "\n".join(lines)
 
+    _STOPWORDS = frozenset({
+        "with", "this", "that", "from", "into", "have", "will", "must",
+        "only", "when", "what", "where", "which", "using", "used", "uses",
+        "make", "keep", "your", "their", "about", "should", "never",
+    })
+
     def check_violation(
         self,
         proposed_action: str,
@@ -182,11 +188,12 @@ class DecisionLock:
         proposed_lower = proposed_action.lower()
 
         for dec in locked:
-            # Build keyword set from the decision
+            # Build keyword set from the decision, stripping punctuation & stopwords
             dec_text = f"{dec['title']} {dec['description']}".lower()
             dec_keywords = set(
-                word for word in dec_text.split()
-                if len(word) > 3 and word.isalnum()
+                cleaned for raw in dec_text.split()
+                for cleaned in (raw.strip(".,:;!?()[]{}\"'`"),)
+                if len(cleaned) > 3 and cleaned.isalnum() and cleaned not in self._STOPWORDS
             )
 
             # Check for keyword overlap

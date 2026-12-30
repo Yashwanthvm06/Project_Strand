@@ -32,7 +32,9 @@ class DriftDetector:
 
     # ── File Change Check ────────────────────────────────────────────
 
-    def check_file_change(self, filepath: str, change_description: str) -> dict:
+    def check_file_change(
+        self, filepath: str, change_description: str, log_event: bool = True
+    ) -> dict:
         """
         Check if modifying a file might cause drift.
 
@@ -108,11 +110,20 @@ class DriftDetector:
                 ),
             })
 
+        # Check locked SHA-256 spans inside this file even outside Git
+        if filepath != "general":
+            span_check = self.check_span_locks(target_path=norm_path)
+            result["blocks"].extend(span_check.get("blocks", []))
+            result["warnings"].extend(span_check.get("warnings", []))
+            if not span_check.get("allowed", True):
+                result["allowed"] = False
+
         # Log the event
-        severity = "warning" if result["warnings"] else "info"
-        if result["blocks"]:
-            severity = "critical"
-        self._log_drift_event("file_change", result, severity)
+        if log_event:
+            severity = "warning" if result["warnings"] else "info"
+            if result["blocks"]:
+                severity = "critical"
+            self._log_drift_event("file_change", result, severity)
 
         return result
 
@@ -122,7 +133,8 @@ class DriftDetector:
         self,
         action: str,
         package_name: str,
-        ecosystem: str = "node",
+        ecosystem: Optional[str] = None,
+        log_event: bool = True,
     ) -> dict:
         """
         Check if adding/removing a dependency violates locked decisions.
@@ -178,11 +190,11 @@ class DriftDetector:
                     result["allowed"] = False
 
             elif action == "remove":
-                current_deps = (
-                    dna.get("tech_stack", {})
-                    .get("dependencies", {})
-                    .get(ecosystem, [])
-                )
+                deps_map = dna.get("tech_stack", {}).get("dependencies", {})
+                if ecosystem:
+                    current_deps = deps_map.get(ecosystem, [])
+                else:
+                    current_deps = [d for dep_list in deps_map.values() for d in dep_list]
                 if package_name in current_deps:
                     result["blocks"].append({
                         "type": "removing_approved_dependency",
@@ -194,12 +206,13 @@ class DriftDetector:
                     })
                     result["allowed"] = False
 
-        severity = "info"
-        if result["warnings"]:
-            severity = "warning"
-        if result["blocks"]:
-            severity = "critical"
-        self._log_drift_event("dependency_change", result, severity)
+        if log_event:
+            severity = "info"
+            if result["warnings"]:
+                severity = "warning"
+            if result["blocks"]:
+                severity = "critical"
+            self._log_drift_event("dependency_change", result, severity)
 
         return result
 
@@ -292,7 +305,7 @@ class DriftDetector:
 
         try:
             status_proc = subprocess.run(
-                ["git", "status", "--porcelain"],
+                ["git", "status", "--porcelain", "-uall"],
                 cwd=root,
                 capture_output=True,
                 text=True,
@@ -328,7 +341,7 @@ class DriftDetector:
 
         # Check modified files against key/config files & locked decisions
         for filepath in changed_files:
-            fc = self.check_file_change(filepath, "git_audit uncommitted edit")
+            fc = self.check_file_change(filepath, "git_audit uncommitted edit", log_event=False)
             result["warnings"].extend(fc.get("warnings", []))
             result["blocks"].extend(fc.get("blocks", []))
 
@@ -349,23 +362,38 @@ class DriftDetector:
                 continue
 
             ecosystem = "node" if Path(dep_file).name == "package.json" else "python"
+            removed_pkgs = set()
+            added_pkgs = []
             for diff_line in diff_proc.stdout.splitlines():
-                if not diff_line.startswith("+") or diff_line.startswith("+++"):
+                if diff_line.startswith("---") or diff_line.startswith("+++"):
                     continue
-                added = diff_line[1:].strip()
+                is_add = diff_line.startswith("+")
+                is_rem = diff_line.startswith("-")
+                if not (is_add or is_rem):
+                    continue
+                raw = diff_line[1:].strip()
                 pkg_name = None
                 if ecosystem == "node":
-                    m = re.match(r'^"([^"]+)":\s*"', added)
+                    m = re.match(r'^"([^"]+)":\s*"', raw)
                     if m and m.group(1) not in ("name", "version", "description", "scripts"):
                         pkg_name = m.group(1)
                 else:
-                    if added and not added.startswith("#"):
-                        pkg_name = re.split(r"[=<>~!\[ ]", added)[0].strip()
+                    if raw and not raw.startswith("#"):
+                        pkg_name = re.split(r"[=<>~!\[ ]", raw)[0].strip()
 
                 if pkg_name:
-                    dep_check = self.check_dependency_change("add", pkg_name, ecosystem)
-                    result["warnings"].extend(dep_check.get("warnings", []))
-                    result["blocks"].extend(dep_check.get("blocks", []))
+                    if is_rem:
+                        removed_pkgs.add(pkg_name)
+                    else:
+                        added_pkgs.append(pkg_name)
+
+            # Ignore packages that were only re-formatted (e.g. trailing comma added)
+            for pkg_name in added_pkgs:
+                if pkg_name in removed_pkgs:
+                    continue
+                dep_check = self.check_dependency_change("add", pkg_name, ecosystem, log_event=False)
+                result["warnings"].extend(dep_check.get("warnings", []))
+                result["blocks"].extend(dep_check.get("blocks", []))
 
         # Verify any SHA-256 locked code spans (even inside non-frozen files)
         span_check = self.check_span_locks()
@@ -379,12 +407,15 @@ class DriftDetector:
         self._log_drift_event("git_audit", result, severity)
         return result
 
-    def check_span_locks(self) -> dict:
-        """Verify SHA-256 hashes of all locked functions/spans in the project."""
+    def check_span_locks(self, target_path: Optional[str] = None) -> dict:
+        """Verify SHA-256 hashes of locked functions/spans (all or for one file)."""
         from .dna import DNAGenerator
 
         dna = self.store.read_dna()
         spans = dna.get("locked_spans", [])
+        if target_path:
+            norm_target = target_path.replace("\\", "/").lstrip("./")
+            spans = [s for s in spans if s["path"].replace("\\", "/").lstrip("./") == norm_target]
         result = {"allowed": True, "warnings": [], "blocks": []}
         if not spans:
             return result

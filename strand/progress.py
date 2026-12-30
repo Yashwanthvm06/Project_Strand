@@ -255,7 +255,7 @@ class ProgressTracker:
                     }.get(task["status"], "⬜")
 
                     by_str = f" ({task['completed_by']})" if task.get("completed_by") else ""
-                    lines.append(f"  {task_icon} {task['title']}{by_str}")
+                    lines.append(f"  {task_icon} [{task['id']}] {task['title']}{by_str}")
                     if task.get("notes"):
                         lines.append(f"     ↳ {task['notes']}")
             else:
