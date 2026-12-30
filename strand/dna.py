@@ -204,8 +204,8 @@ class DNAGenerator:
         """Set the current project phase."""
         return self.update_dna({"current_phase": phase})
 
-    def freeze_path(self, path: str) -> dict:
-        """Freeze a relative file or folder path inside project_root."""
+    def _validate_rel_path(self, path: str) -> str:
+        """Validate and normalize a relative path inside project_root."""
         norm = path.replace("\\", "/").strip()
         if (
             not norm
@@ -216,6 +216,11 @@ class DNAGenerator:
             or (len(norm) > 1 and norm[1] == ":")
         ):
             raise ValueError("Invalid path for freeze_path")
+        return norm
+
+    def freeze_path(self, path: str) -> dict:
+        """Freeze a relative file or folder path inside project_root."""
+        norm = self._validate_rel_path(path)
         dna = self.store.read_dna()
         frozen = dna.setdefault("frozen_paths", [])
         if norm not in frozen:
@@ -313,7 +318,7 @@ class DNAGenerator:
                     if (len(nxt) - len(nxt.lstrip())) <= base_indent and not nxt.lstrip().startswith(("}", ")")):
                         break
                     block.append(nxt)
-                return "\n".join(block)
+                return "\n".join(block).rstrip()
         raise ValueError(f"Symbol or range '{symbol}' not found in {filepath.name}")
 
     def lock_span(self, spec: str) -> dict:
@@ -321,10 +326,10 @@ class DNAGenerator:
         if ":" not in spec:
             raise ValueError("Span spec must be 'filepath:symbol_or_start-end'")
         rel_path, symbol = spec.rsplit(":", 1)
-        rel_path = rel_path.replace("\\", "/").strip()
+        rel_path = self._validate_rel_path(rel_path)
         symbol = symbol.strip()
-        if not rel_path or "\x00" in rel_path or ".." in rel_path.split("/") or not symbol:
-            raise ValueError("Invalid span path or symbol")
+        if not symbol:
+            raise ValueError("Invalid span symbol")
         target = self.store.project_root / rel_path
         if not target.is_file():
             raise ValueError(f"File not found: {rel_path}")

@@ -6,6 +6,7 @@ Checks proposed changes against locked decisions, tech stack, and architecture.
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import uuid
@@ -50,11 +51,13 @@ class DriftDetector:
             "blocks": [],
         }
 
-        # Check if path is in frozen_paths
+        # Check if path is in frozen_paths (case-insensitive on Windows)
         norm_path = filepath.replace("\\", "/").lstrip("./")
+        cmp_path = norm_path.lower() if os.name == "nt" else norm_path
         for frozen in dna.get("frozen_paths", []):
             norm_frozen = frozen.replace("\\", "/").lstrip("./").rstrip("/")
-            if norm_path == norm_frozen or norm_path.startswith(norm_frozen + "/"):
+            cmp_frozen = norm_frozen.lower() if os.name == "nt" else norm_frozen
+            if cmp_path == cmp_frozen or cmp_path.startswith(cmp_frozen + "/"):
                 result["blocks"].append({
                     "type": "frozen_path",
                     "message": (
@@ -321,8 +324,12 @@ class DriftDetector:
         if status_proc.returncode != 0:
             result["warnings"].append({
                 "type": "not_a_git_repo",
-                "message": "⚠️ Project is not a Git repository; skipping git_audit.",
+                "message": "⚠️ Project is not a Git repository; ran span-lock check only.",
             })
+            span_check = self.check_span_locks()
+            result["blocks"].extend(span_check.get("blocks", []))
+            if result["blocks"]:
+                result["allowed"] = False
             return result
 
         result["is_git_repo"] = True
@@ -395,9 +402,14 @@ class DriftDetector:
                 result["warnings"].extend(dep_check.get("warnings", []))
                 result["blocks"].extend(dep_check.get("blocks", []))
 
-        # Verify any SHA-256 locked code spans (even inside non-frozen files)
+        # Verify any SHA-256 locked code spans (deduplicating against per-file checks)
         span_check = self.check_span_locks()
-        result["blocks"].extend(span_check.get("blocks", []))
+        seen_blocks = {(b.get("type"), b.get("message")) for b in result["blocks"]}
+        for b in span_check.get("blocks", []):
+            key = (b.get("type"), b.get("message"))
+            if key not in seen_blocks:
+                result["blocks"].append(b)
+                seen_blocks.add(key)
         result["warnings"].extend(span_check.get("warnings", []))
 
         if result["blocks"]:
@@ -415,7 +427,11 @@ class DriftDetector:
         spans = dna.get("locked_spans", [])
         if target_path:
             norm_target = target_path.replace("\\", "/").lstrip("./")
-            spans = [s for s in spans if s["path"].replace("\\", "/").lstrip("./") == norm_target]
+            cmp_target = norm_target.lower() if os.name == "nt" else norm_target
+            spans = [
+                s for s in spans
+                if (s["path"].replace("\\", "/").lstrip("./").lower() if os.name == "nt" else s["path"].replace("\\", "/").lstrip("./")) == cmp_target
+            ]
         result = {"allowed": True, "warnings": [], "blocks": []}
         if not spans:
             return result
