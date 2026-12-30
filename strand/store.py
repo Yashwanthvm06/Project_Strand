@@ -1,20 +1,22 @@
 """
-🧬 Strand DNA — Core Storage Layer
-Manages the .strand/ directory and all persistent JSON data files.
+🧬 Strand DNA — File Storage Adapter
+Implements StrandStorePort with mtime-aware caching to minimize
+repeated JSON parsing and transient RAM allocations.
 """
 
 import json
-import os
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 
 class StrandStore:
     """
     Manages the .strand/ directory within a project root.
-    All Strand data is stored as JSON files in this directory.
+    Uses __slots__ and an mtime-checked cache to keep RAM minimal.
     """
+
+    __slots__ = ("project_root", "strand_dir", "_cache")
 
     STRAND_DIR = ".strand"
     DNA_FILE = "project_dna.json"
@@ -24,18 +26,14 @@ class StrandStore:
     DRIFT_LOG_FILE = "drift_log.json"
 
     def __init__(self, project_root: Optional[str] = None):
-        """
-        Initialize the store.
-
-        Args:
-            project_root: Path to the project root directory. Defaults to CWD.
-        """
         self.project_root = Path(project_root) if project_root else Path.cwd()
         self.strand_dir = self.project_root / self.STRAND_DIR
+        self._cache: Dict[str, Tuple[int, dict]] = {}
 
-    def initialize(self):
+    def initialize(self) -> None:
         """Create the .strand/ directory and all initial data files."""
         self.strand_dir.mkdir(parents=True, exist_ok=True)
+        self._cache.clear()
 
         defaults = {
             self.DNA_FILE: self._default_dna(),
@@ -59,42 +57,65 @@ class StrandStore:
     def read_dna(self) -> dict:
         return self._read(self.strand_dir / self.DNA_FILE)
 
-    def write_dna(self, data: dict):
+    def write_dna(self, data: dict) -> None:
         data["last_updated"] = datetime.now().isoformat()
         self._write(self.strand_dir / self.DNA_FILE, data)
-        self.sync_markdown()
+        self.sync_markdown(dna=data)
 
     # ── Decisions ────────────────────────────────────────────────────
 
     def read_decisions(self) -> dict:
         return self._read(self.strand_dir / self.DECISIONS_FILE)
 
-    def write_decisions(self, data: dict):
+    def write_decisions(self, data: dict) -> None:
         self._write(self.strand_dir / self.DECISIONS_FILE, data)
-        self.sync_markdown()
+        self.sync_markdown(decisions_data=data)
 
     # ── Progress ─────────────────────────────────────────────────────
 
     def read_progress(self) -> dict:
         return self._read(self.strand_dir / self.PROGRESS_FILE)
 
-    def write_progress(self, data: dict):
+    def write_progress(self, data: dict) -> None:
         self._write(self.strand_dir / self.PROGRESS_FILE, data)
-        self.sync_markdown()
+        self.sync_markdown(progress=data)
+
+    # ── Sessions ─────────────────────────────────────────────────────
+
+    def read_sessions(self) -> dict:
+        return self._read(self.strand_dir / self.SESSIONS_FILE)
+
+    def write_sessions(self, data: dict) -> None:
+        self._write(self.strand_dir / self.SESSIONS_FILE, data)
+
+    # ── Drift Log ────────────────────────────────────────────────────
+
+    def read_drift_log(self) -> dict:
+        return self._read(self.strand_dir / self.DRIFT_LOG_FILE)
+
+    def write_drift_log(self, data: dict) -> None:
+        self._write(self.strand_dir / self.DRIFT_LOG_FILE, data)
 
     # ── Human-Readable Markdown Sync ─────────────────────────────────
 
-    def sync_markdown(self):
+    def sync_markdown(
+        self,
+        dna: Optional[dict] = None,
+        decisions_data: Optional[dict] = None,
+        progress: Optional[dict] = None,
+    ) -> None:
         """
-        Sync a clean human-readable .strand/STRAND.md file whenever DNA,
-        decisions, or progress change (useful for humans & web AIs).
+        Sync .strand/STRAND.md using already-loaded dicts when available
+        to avoid redundant disk reads and JSON allocations.
         """
         if not self.is_initialized():
             return
         try:
-            dna = self.read_dna()
-            decisions = self.read_decisions().get("decisions", [])
-            progress = self.read_progress()
+            dna = dna if dna is not None else self.read_dna()
+            decisions = (
+                decisions_data if decisions_data is not None else self.read_decisions()
+            ).get("decisions", [])
+            progress = progress if progress is not None else self.read_progress()
         except (IOError, json.JSONDecodeError):
             return
 
@@ -134,33 +155,33 @@ class StrandStore:
         with open(self.strand_dir / "STRAND.md", "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
-    # ── Sessions ─────────────────────────────────────────────────────
-
-    def read_sessions(self) -> dict:
-        return self._read(self.strand_dir / self.SESSIONS_FILE)
-
-    def write_sessions(self, data: dict):
-        self._write(self.strand_dir / self.SESSIONS_FILE, data)
-
-    # ── Drift Log ────────────────────────────────────────────────────
-
-    def read_drift_log(self) -> dict:
-        return self._read(self.strand_dir / self.DRIFT_LOG_FILE)
-
-    def write_drift_log(self, data: dict):
-        self._write(self.strand_dir / self.DRIFT_LOG_FILE, data)
-
     # ── Internals ────────────────────────────────────────────────────
 
     def _read(self, filepath: Path) -> dict:
-        """Read and parse a JSON file."""
-        with open(filepath, "r", encoding="utf-8") as f:
-            return json.load(f)
+        """Read and parse a JSON file with mtime-based cache validation."""
+        key = filepath.name
+        try:
+            mtime_ns = filepath.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = -1
 
-    def _write(self, filepath: Path, data: dict):
-        """Write data to a JSON file with pretty formatting."""
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
+
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self._cache[key] = (mtime_ns, data)
+        return data
+
+    def _write(self, filepath: Path, data: dict) -> None:
+        """Write compact JSON to disk and refresh the mtime cache."""
         with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+            json.dump(data, f, separators=(",", ":"), ensure_ascii=False)
+        try:
+            self._cache[filepath.name] = (filepath.stat().st_mtime_ns, data)
+        except OSError:
+            self._cache.pop(filepath.name, None)
 
     def _default_dna(self) -> dict:
         """Return the default empty DNA structure."""

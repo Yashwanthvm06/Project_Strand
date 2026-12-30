@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from .store import StrandStore
+from .ports import StrandStorePort
 from .decisions import DecisionLock
 from .progress import ProgressTracker
 
@@ -16,10 +16,13 @@ from .progress import ProgressTracker
 class OnboardingGate:
     """
     Generates mandatory onboarding briefings and manages AI sessions.
-    When a new AI connects, it MUST call strand_onboard first.
+    When a new AI connects, it MUST call strand_session(action='start') first.
     """
 
-    def __init__(self, store: StrandStore):
+    __slots__ = ("store", "decisions", "progress")
+    MAX_SESSIONS = 50
+
+    def __init__(self, store: StrandStorePort):
         self.store = store
         self.decisions = DecisionLock(store)
         self.progress = ProgressTracker(store)
@@ -134,6 +137,8 @@ class OnboardingGate:
             "files_modified": [],
         }
         sessions["sessions"].append(session)
+        if len(sessions["sessions"]) > self.MAX_SESSIONS:
+            sessions["sessions"] = sessions["sessions"][-self.MAX_SESSIONS:]
         self.store.write_sessions(sessions)
 
         return session

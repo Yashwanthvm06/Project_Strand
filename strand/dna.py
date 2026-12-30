@@ -5,18 +5,28 @@ that defines your project's identity, stack, and architecture.
 """
 
 from datetime import datetime
-from typing import Optional
+import heapq
+from typing import Iterator, Optional, Tuple
 
-from .store import StrandStore
+from .ports import StrandStorePort
 from .scanner import ProjectScanner
 
 
 class DNAGenerator:
     """Generates, updates, and manages the project DNA profile."""
 
-    def __init__(self, store: StrandStore):
+    __slots__ = ("store", "_scanner")
+
+    def __init__(self, store: StrandStorePort):
         self.store = store
-        self.scanner = ProjectScanner(str(store.project_root))
+        self._scanner: Optional[ProjectScanner] = None
+
+    @property
+    def scanner(self) -> ProjectScanner:
+        """Lazily instantiate ProjectScanner only when scanning is requested."""
+        if self._scanner is None:
+            self._scanner = ProjectScanner(str(self.store.project_root))
+        return self._scanner
 
     def generate_dna(
         self,
@@ -191,10 +201,12 @@ class DNAGenerator:
 
     def freeze_path(self, path: str) -> dict:
         """Freeze a file or folder path so AIs cannot modify it without unlocking."""
-        dna = self.store.read_dna()
         norm = path.replace("\\", "/").strip()
+        if not norm or "\x00" in norm or ".." in norm.split("/"):
+            raise ValueError("Invalid path for freeze_path")
+        dna = self.store.read_dna()
         frozen = dna.setdefault("frozen_paths", [])
-        if norm and norm not in frozen:
+        if norm not in frozen:
             frozen.append(norm)
             self.store.write_dna(dna)
         return dna
@@ -209,40 +221,42 @@ class DNAGenerator:
             self.store.write_dna(dna)
         return dna
 
+    def _iter_searchable_items(self) -> Iterator[Tuple[str, str]]:
+        """Stream searchable records without materializing all items in RAM."""
+        dna = self.store.read_dna()
+        for g in dna.get("guidelines", []):
+            yield ("guideline", g)
+        for c in dna.get("constraints", []):
+            yield ("constraint", c)
+        for d in self.store.read_decisions().get("decisions", []):
+            tag = "LOCKED" if d.get("locked") else "open"
+            yield ("decision", f"[{tag}][{d['category']}] {d['title']}: {d['description']}")
+        for ms in self.store.read_progress().get("milestones", []):
+            for t in ms.get("tasks", []):
+                yield ("task", f"[{t['status']}] {ms['title']} -> {t['title']} ({t['id']}) {t.get('notes','')}".strip())
+        for s in self.store.read_sessions().get("sessions", []):
+            yield ("session", f"[{s.get('model','?')}] {s.get('summary','')} {' '.join(s.get('work_done',[]))} {' '.join(s.get('files_modified',[]))}".strip())
+
     def search_memory(self, query: str, limit: int = 8) -> list:
         """
-        Lightweight offline search across decisions, tasks, guidelines,
-        constraints, and session history without needing a vector DB.
+        Zero-dependency streaming search across decisions, tasks, guidelines,
+        constraints, and session history using bounded top-k selection.
         """
-        terms = [w.lower() for w in query.split() if len(w) > 1]
+        terms = tuple(w.lower() for w in query.split() if len(w) > 1)
         if not terms:
             return []
 
-        candidates = []
-        dna = self.store.read_dna()
-        for g in dna.get("guidelines", []):
-            candidates.append(("guideline", g))
-        for c in dna.get("constraints", []):
-            candidates.append(("constraint", c))
-        for d in self.store.read_decisions().get("decisions", []):
-            tag = "LOCKED" if d.get("locked") else "open"
-            candidates.append(("decision", f"[{tag}][{d['category']}] {d['title']}: {d['description']}"))
-        for ms in self.store.read_progress().get("milestones", []):
-            for t in ms.get("tasks", []):
-                candidates.append(("task", f"[{t['status']}] {ms['title']} -> {t['title']} ({t['id']}) {t.get('notes','')}".strip()))
-        for s in self.store.read_sessions().get("sessions", []):
-            txt = f"[{s.get('model','?')}] {s.get('summary','')} {' '.join(s.get('work_done',[]))} {' '.join(s.get('files_modified',[]))}".strip()
-            candidates.append(("session", txt))
-
-        scored = []
-        for kind, text in candidates:
-            low = text.lower()
-            score = sum(1 for term in terms if term in low)
-            if score > 0:
-                scored.append((score, kind, text))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [{"type": k, "match": txt} for _, k, txt in scored[:limit]]
+        limit = max(1, min(limit, 50))
+        top = heapq.nlargest(
+            limit,
+            (
+                (sum(1 for term in terms if term in text.lower()), idx, kind, text)
+                for idx, (kind, text) in enumerate(self._iter_searchable_items())
+                if any(term in text.lower() for term in terms)
+            ),
+            key=lambda x: (x[0], -x[1]),
+        )
+        return [{"type": k, "match": txt} for _, _, k, txt in top]
 
     def _deep_update(self, base: dict, updates: dict):
         """Recursively merge updates into the base dictionary."""

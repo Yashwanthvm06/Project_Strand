@@ -5,12 +5,15 @@ databases, tools, dependencies, and directory structure.
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
 
 class ProjectScanner:
-    """Scans a project directory to build a comprehensive tech profile."""
+    """Scans a project directory with os.scandir() to minimize RAM allocations."""
+
+    __slots__ = ("root",)
 
     # ── Indicator files → what they tell us ──────────────────────────
 
@@ -313,38 +316,40 @@ class ProjectScanner:
 
     # ── Directory structure ──────────────────────────────────────────
 
-    def _scan_directory_structure(self, max_depth: int = 3) -> dict:
-        """Build a tree representation of the project directory."""
-        return self._build_tree(self.root, depth=0, max_depth=max_depth)
+    def _scan_directory_structure(self, max_depth: int = 2) -> dict:
+        """Build a bounded tree representation using os.scandir() (low RAM)."""
+        return self._build_tree(str(self.root), depth=0, max_depth=max_depth)
 
-    def _build_tree(self, path: Path, depth: int, max_depth: int) -> dict:
-        """Recursively build a directory tree."""
+    def _build_tree(self, path: str, depth: int, max_depth: int) -> dict:
+        """Iteratively scan up to 25 entries per directory without Path allocations."""
         if depth >= max_depth:
-            return {"...": "truncated at max depth"}
+            return {"...": "max_depth"}
 
         tree = {}
         try:
-            items = sorted(path.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
-            count = 0
-            for item in items:
-                if item.name.startswith(".") and item.name not in (".env.example",):
-                    if item.name in (".github",):
-                        tree[f"📁 {item.name}/"] = "CI/CD workflows"
-                    continue
-                if item.name in self.SKIP_DIRS:
-                    continue
-                if count >= 40:  # Limit items per directory
-                    tree["..."] = f"and more items"
-                    break
+            with os.scandir(path) as entries:
+                items = sorted(entries, key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        except (PermissionError, OSError):
+            return {"!": "permission_denied"}
 
-                if item.is_dir():
-                    subtree = self._build_tree(item, depth + 1, max_depth)
-                    tree[f"📁 {item.name}/"] = subtree
-                else:
-                    tree[f"📄 {item.name}"] = None
-                count += 1
-        except PermissionError:
-            tree["⚠️ permission denied"] = None
+        count = 0
+        for entry in items:
+            name = entry.name
+            if name.startswith(".") and name not in (".env.example",):
+                if name == ".github":
+                    tree[".github/"] = "CI"
+                continue
+            if name in self.SKIP_DIRS:
+                continue
+            if count >= 25:
+                tree["..."] = "more"
+                break
+
+            if entry.is_dir(follow_symlinks=False):
+                tree[f"{name}/"] = self._build_tree(entry.path, depth + 1, max_depth)
+            else:
+                tree[name] = None
+            count += 1
 
         return tree
 

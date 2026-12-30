@@ -8,16 +8,18 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 
-from .store import StrandStore
+from .ports import StrandStorePort
 
 
 class ProgressTracker:
     """Tracks project milestones, tasks, and overall completion percentage."""
 
+    __slots__ = ("store",)
+
     TASK_STATUSES = ["not_started", "in_progress", "completed", "blocked"]
     MILESTONE_STATUSES = ["not_started", "in_progress", "completed"]
 
-    def __init__(self, store: StrandStore):
+    def __init__(self, store: StrandStorePort):
         self.store = store
 
     # ── Milestones ───────────────────────────────────────────────────

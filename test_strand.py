@@ -225,12 +225,7 @@ if __name__ == "__main__":
     try:
         with open(os.path.join(tmp_mcp, "package.json"), "w", encoding="utf-8") as f:
             json.dump({"name": "mcp-e2e", "dependencies": {"react": "^18"}}, f)
-        srv.store = StrandStore(tmp_mcp)
-        srv.dna_gen = DNAGenerator(srv.store)
-        srv.decision_lock = DecisionLock(srv.store)
-        srv.onboarding_gate = OnboardingGate(srv.store)
-        srv.progress_tracker = ProgressTracker(srv.store)
-        srv.drift_detector = DriftDetector(srv.store)
+        srv.set_project_root(tmp_mcp)
 
         async def _verify_mcp():
             r = await srv.mcp.call_tool("strand_setup", {"project_name": "E2E"})

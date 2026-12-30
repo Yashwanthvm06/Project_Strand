@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from .store import StrandStore
+from .ports import StrandStorePort
 from .decisions import DecisionLock
 
 
@@ -22,7 +22,10 @@ class DriftDetector:
     something that's been locked or approved by the user.
     """
 
-    def __init__(self, store: StrandStore):
+    __slots__ = ("store", "decisions")
+    MAX_DRIFT_EVENTS = 100
+
+    def __init__(self, store: StrandStorePort):
         self.store = store
         self.decisions = DecisionLock(store)
 
@@ -447,9 +450,9 @@ class DriftDetector:
         }
         data["drift_events"].append(event)
 
-        # Keep only last 200 events
-        if len(data["drift_events"]) > 200:
-            data["drift_events"] = data["drift_events"][-200:]
+        # Keep only last MAX_DRIFT_EVENTS events to bound RAM/disk
+        if len(data["drift_events"]) > self.MAX_DRIFT_EVENTS:
+            data["drift_events"] = data["drift_events"][-self.MAX_DRIFT_EVENTS:]
 
         self.store.write_drift_log(data)
 

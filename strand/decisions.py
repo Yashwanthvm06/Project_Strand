@@ -9,11 +9,13 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 
-from .store import StrandStore
+from .ports import StrandStorePort
 
 
 class DecisionLock:
     """Manages project decisions and their lock status."""
+
+    __slots__ = ("store",)
 
     CATEGORIES = [
         "stack",        # Technology stack choices
@@ -28,7 +30,7 @@ class DecisionLock:
         "other",        # Anything else
     ]
 
-    def __init__(self, store: StrandStore):
+    def __init__(self, store: StrandStorePort):
         self.store = store
 
     def add_decision(

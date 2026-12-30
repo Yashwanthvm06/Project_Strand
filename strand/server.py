@@ -31,12 +31,63 @@ PROJECT_ROOT = os.environ.get(
     sys.argv[1] if len(sys.argv) > 1 else os.getcwd(),
 )
 
-store = StrandStore(PROJECT_ROOT)
-dna_gen = DNAGenerator(store)
-decision_lock = DecisionLock(store)
-onboarding_gate = OnboardingGate(store)
-progress_tracker = ProgressTracker(store)
-drift_detector = DriftDetector(store)
+class _Container:
+    """Lazy DI container with __slots__ so services allocate RAM only on first use."""
+
+    __slots__ = ("_store", "_dna", "_decisions", "_onboarding", "_progress", "_drift")
+
+    def __init__(self, project_root: str):
+        self.reset(StrandStore(project_root))
+
+    def reset(self, new_store: StrandStore) -> None:
+        self._store = new_store
+        self._dna = None
+        self._decisions = None
+        self._onboarding = None
+        self._progress = None
+        self._drift = None
+
+    @property
+    def store(self) -> StrandStore:
+        return self._store
+
+    @property
+    def dna(self) -> DNAGenerator:
+        if self._dna is None:
+            self._dna = DNAGenerator(self._store)
+        return self._dna
+
+    @property
+    def decisions(self) -> DecisionLock:
+        if self._decisions is None:
+            self._decisions = DecisionLock(self._store)
+        return self._decisions
+
+    @property
+    def onboarding(self) -> OnboardingGate:
+        if self._onboarding is None:
+            self._onboarding = OnboardingGate(self._store)
+        return self._onboarding
+
+    @property
+    def progress(self) -> ProgressTracker:
+        if self._progress is None:
+            self._progress = ProgressTracker(self._store)
+        return self._progress
+
+    @property
+    def drift(self) -> DriftDetector:
+        if self._drift is None:
+            self._drift = DriftDetector(self._store)
+        return self._drift
+
+
+_c = _Container(PROJECT_ROOT)
+
+
+def set_project_root(project_root: str) -> None:
+    """Rebind the server container to a different project root (useful in tests)."""
+    _c.reset(StrandStore(project_root))
 
 
 def _compact_json(data: dict) -> str:
@@ -52,9 +103,9 @@ def strand_setup(
 ) -> str:
     """Initialize Strand DNA or rescan stack/structure (rescan=True preserves user notes)."""
     if rescan:
-        if not store.is_initialized():
+        if not _c.store.is_initialized():
             return "ERR: Not initialized. Run strand_setup(rescan=False) first."
-        dna = dna_gen.rescan()
+        dna = _c.dna.rescan()
         ts = dna["tech_stack"]
         return (
             f"OK rescan | lang={','.join(ts['languages'])} | "
@@ -62,8 +113,8 @@ def strand_setup(
             f"tools={','.join(ts['tools'])}"
         )
 
-    store.initialize()
-    dna = dna_gen.generate_dna(project_name, problem_statement, proposed_solution)
+    _c.store.initialize()
+    dna = _c.dna.generate_dna(project_name, problem_statement, proposed_solution)
     ts = dna["tech_stack"]
     return _compact_json(
         {
@@ -87,19 +138,19 @@ def strand_session(
     files_modified: str = "",
 ) -> str:
     """Manage sessions: action=start|end|handoff|status. Comma-separated work_done/files_modified."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
     if action == "start":
-        session = onboarding_gate.start_session(model_name)
-        return f"SESSION:{session['id']}\n{onboarding_gate.generate_onboarding()}"
+        session = _c.onboarding.start_session(model_name)
+        return f"SESSION:{session['id']}\n{_c.onboarding.generate_onboarding()}"
 
     if action == "status":
-        dna = dna_gen.get_dna()
-        prog = progress_tracker.get_progress()
-        locked_count = len(decision_lock.list_decisions(locked_only=True))
-        total_decisions = len(decision_lock.list_decisions())
-        next_task_obj = progress_tracker.get_next_task()
+        dna = _c.dna.get_dna()
+        prog = _c.progress.get_progress()
+        locked_count = len(_c.decisions.list_decisions(locked_only=True))
+        total_decisions = len(_c.decisions.list_decisions())
+        next_task_obj = _c.progress.get_next_task()
         next_task = next_task_obj["title"] if next_task_obj else "none"
         total_ms = len(prog["milestones"])
         completed_ms = sum(1 for ms in prog["milestones"] if ms["status"] == "completed")
@@ -117,28 +168,28 @@ def strand_session(
 
     if action == "end":
         if not session_id:
-            last = onboarding_gate.get_last_session()
+            last = _c.onboarding.get_last_session()
             if not last:
                 return "ERR: No active session. Pass session_id from action='start'."
             session_id = last["id"]
         try:
             work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
             files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
-            session = onboarding_gate.end_session(session_id, summary, work_list, files_list)
+            session = _c.onboarding.end_session(session_id, summary, work_list, files_list)
             return f"OK session ended ({session['id']}): {session['summary']} [{len(work_list)} items, {len(files_list)} files]"
         except ValueError as e:
             return f"ERR: {e}"
 
     if action == "handoff":
-        dna = dna_gen.get_dna()
+        dna = _c.dna.get_dna()
         parts = [f"HANDOFF: {dna.get('project_name', 'Unknown')}"]
-        last = onboarding_gate.get_last_session()
+        last = _c.onboarding.get_last_session()
         if last:
             parts.append(f"LAST:[{last.get('model','?')}] {last.get('summary','')}")
             if last.get("files_modified"):
                 parts.append(f"FILES:{','.join(last['files_modified'][:8])}")
-        parts.append(progress_tracker.get_progress_report(compact=True))
-        parts.append(decision_lock.get_locked_constraints(compact=True))
+        parts.append(_c.progress.get_progress_report(compact=True))
+        parts.append(_c.decisions.get_locked_constraints(compact=True))
         if dna.get("guidelines"):
             parts.append(f"GUIDELINES:{'; '.join(dna['guidelines'])}")
         if dna.get("constraints"):
@@ -156,15 +207,15 @@ def strand_dna(
     full: bool = False,
 ) -> str:
     """Manage DNA: action=get|approve|update|add_guideline|add_constraint|freeze|unfreeze|search."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
     if action == "get":
-        data = dna_gen.get_dna() if full else dna_gen.get_compact_dna()
+        data = _c.dna.get_dna() if full else _c.dna.get_compact_dna()
         return _compact_json(data)
 
     if action == "approve":
-        dna = dna_gen.approve_dna()
+        dna = _c.dna.approve_dna()
         return f"OK DNA approved ({dna.get('approved_at')})."
 
     if action == "update":
@@ -182,37 +233,40 @@ def strand_dna(
             else:
                 current[part] = {}
                 current = current[part]
-        dna_gen.update_dna(updates)
+        _c.dna.update_dna(updates)
         return f"OK updated {section}."
 
     if action == "add_guideline":
         if not value:
             return "ERR: Provide guideline in 'value'."
-        dna_gen.add_guideline(value)
+        _c.dna.add_guideline(value)
         return f"OK guideline added: {value}"
 
     if action == "add_constraint":
         if not value:
             return "ERR: Provide constraint in 'value'."
-        dna_gen.add_constraint(value)
+        _c.dna.add_constraint(value)
         return f"OK constraint added: {value}"
 
     if action == "freeze":
         if not value:
             return "ERR: Provide file/folder path in 'value'."
-        dna_gen.freeze_path(value)
+        try:
+            _c.dna.freeze_path(value)
+        except ValueError as e:
+            return f"ERR: {e}"
         return f"FROZEN: {value}"
 
     if action == "unfreeze":
         if not value:
             return "ERR: Provide file/folder path in 'value'."
-        dna_gen.unfreeze_path(value)
+        _c.dna.unfreeze_path(value)
         return f"UNFROZEN: {value}"
 
     if action == "search":
         if not value:
             return "ERR: Provide search query in 'value'."
-        hits = dna_gen.search_memory(value)
+        hits = _c.dna.search_memory(value)
         if not hits:
             return "No matches found."
         return "\n".join(f"[{h['type']}] {h['match']}" for h in hits)
@@ -231,13 +285,13 @@ def strand_decisions(
     locked_only: bool = False,
 ) -> str:
     """Manage locked decisions: action=list|lock|unlock. category=stack|architecture|pattern|dependency|structure|workflow|convention|api|database|other."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
     if action == "lock":
         if not title or not description:
             return "ERR: 'title' and 'description' required."
-        dec = decision_lock.add_decision(
+        dec = _c.decisions.add_decision(
             title, description, category or "other", locked=True, reason=reason
         )
         return f"LOCKED [{dec['id']}] [{dec['category']}] {dec['title']}"
@@ -246,13 +300,13 @@ def strand_decisions(
         if not decision_id:
             return "ERR: Provide 'decision_id'."
         try:
-            dec = decision_lock.unlock_decision(decision_id)
+            dec = _c.decisions.unlock_decision(decision_id)
             return f"UNLOCKED [{dec['id']}] {dec['title']}"
         except ValueError as e:
             return f"ERR: {e}"
 
     if action == "list":
-        decisions = decision_lock.list_decisions(
+        decisions = _c.decisions.list_decisions(
             category=category if category else None,
             locked_only=locked_only,
         )
@@ -281,18 +335,18 @@ def strand_progress(
     depends_on: str = "",
 ) -> str:
     """Track progress: action=report|add_milestone|add_task|update_task. depends_on=comma-separated task IDs."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
     if action == "report":
-        return progress_tracker.get_progress_report(compact=True)
+        return _c.progress.get_progress_report(compact=True)
 
     if action == "add_milestone":
         if not title:
             return "ERR: Provide 'title'."
         task_list = [t.strip() for t in tasks.split(",") if t.strip()] if tasks else []
-        ms = progress_tracker.add_milestone(title, description, task_list)
-        prog = progress_tracker.get_progress()
+        ms = _c.progress.add_milestone(title, description, task_list)
+        prog = _c.progress.get_progress()
         return f"OK milestone [{ms['id']}] {ms['title']} ({len(ms['tasks'])} tasks) | {prog['overall_progress']:.1f}%"
 
     if action == "add_task":
@@ -300,7 +354,7 @@ def strand_progress(
             return "ERR: Provide 'milestone_id' and 'title'."
         try:
             deps = [d.strip() for d in depends_on.split(",") if d.strip()] if depends_on else None
-            task = progress_tracker.add_task(milestone_id, title, notes, depends_on=deps)
+            task = _c.progress.add_task(milestone_id, title, notes, depends_on=deps)
             return f"OK task [{task['id']}] {task['title']}"
         except ValueError as e:
             return f"ERR: {e}"
@@ -309,13 +363,13 @@ def strand_progress(
         if not task_id or not status:
             return "ERR: Provide 'task_id' and 'status'."
         try:
-            task = progress_tracker.update_task(
+            task = _c.progress.update_task(
                 task_id,
                 status,
                 completed_by=completed_by if completed_by else None,
                 notes=notes if notes else None,
             )
-            prog = progress_tracker.get_progress()
+            prog = _c.progress.get_progress()
             return f"OK [{task['id']}] {task['title']}->{status} | {prog['overall_progress']:.1f}%"
         except ValueError as e:
             return f"ERR: {e}"
@@ -329,25 +383,25 @@ def strand_check_drift(
     action_type: str = "general",
 ) -> str:
     """Check drift before/after edits: action_type=file_change|dependency|architecture|git_audit|general."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
     if action_type == "git_audit":
-        result = drift_detector.audit_git_changes()
+        result = _c.drift.audit_git_changes()
     elif action_type == "dependency":
         parts = action_description.strip().split(maxsplit=1)
         act = parts[0] if parts else "add"
         package = parts[1] if len(parts) > 1 else action_description
-        result = drift_detector.check_dependency_change(act, package)
+        result = _c.drift.check_dependency_change(act, package)
     elif action_type == "architecture":
-        result = drift_detector.check_architecture_change("modification", action_description)
+        result = _c.drift.check_architecture_change("modification", action_description)
     elif action_type == "file_change":
         parts = action_description.split(":", maxsplit=1)
         filepath = parts[0].strip()
         desc = parts[1].strip() if len(parts) > 1 else ""
-        result = drift_detector.check_file_change(filepath, desc)
+        result = _c.drift.check_file_change(filepath, desc)
     else:
-        result = drift_detector.check_file_change("general", action_description)
+        result = _c.drift.check_file_change("general", action_description)
 
     lines = ["SAFE" if result.get("allowed", True) else "BLOCKED"]
     for block in result.get("blocks", []):
@@ -360,49 +414,49 @@ def strand_check_drift(
 @mcp.tool()
 def strand_drift_log(limit: int = 20) -> str:
     """View recent drift blocks and warnings."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
-    return drift_detector.get_drift_summary(limit=limit)
+    return _c.drift.get_drift_summary(limit=max(1, min(limit, 100)))
 
 
 @mcp.resource("strand://project/dna")
 def resource_dna() -> str:
     """Compact project DNA JSON."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return '{"error":"not_initialized"}'
-    return _compact_json(dna_gen.get_compact_dna())
+    return _compact_json(_c.dna.get_compact_dna())
 
 
 @mcp.resource("strand://project/progress")
 def resource_progress() -> str:
     """Compact progress report."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "not_initialized"
-    return progress_tracker.get_progress_report(compact=True)
+    return _c.progress.get_progress_report(compact=True)
 
 
 @mcp.resource("strand://project/decisions")
 def resource_decisions() -> str:
     """Project decisions JSON."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "[]"
-    return json.dumps(decision_lock.list_decisions(), separators=(",", ":"))
+    return json.dumps(_c.decisions.list_decisions(), separators=(",", ":"))
 
 
 @mcp.resource("strand://project/sessions")
 def resource_sessions() -> str:
     """Session history JSON."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return '{"sessions":[]}'
-    return json.dumps(store.read_sessions(), separators=(",", ":"))
+    return json.dumps(_c.store.read_sessions(), separators=(",", ":"))
 
 
 @mcp.resource("strand://project/onboarding")
 def resource_onboarding() -> str:
     """Compact onboarding briefing."""
-    if not store.is_initialized():
+    if not _c.store.is_initialized():
         return "not_initialized"
-    return onboarding_gate.generate_onboarding()
+    return _c.onboarding.generate_onboarding()
 
 
 def main():
