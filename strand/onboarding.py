@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+from .capture import capture_baseline, capture_session_delta
 from .ports import StrandStorePort
 from .decisions import DecisionLock
 from .progress import ProgressTracker
@@ -90,6 +91,16 @@ class OnboardingGate:
         )
         briefing.append(f"PROGRESS: {pct:.1f}% [{ms_line}] | NEXT: {next_line}")
 
+        # Surface active blockers concisely (0 bytes when none exist!)
+        blocked_items = [
+            f"{t['title']}({t['id']})"
+            for ms in prog.get("milestones", [])
+            for t in ms.get("tasks", [])
+            if t.get("status") == "blocked"
+        ]
+        if blocked_items:
+            briefing.append(f"BLOCKED: {', '.join(blocked_items[:4])}")
+
         if dna.get("guidelines"):
             briefing.append(f"GUIDELINES: {'; '.join(dna['guidelines'])}")
         if dna.get("constraints"):
@@ -146,7 +157,8 @@ class OnboardingGate:
             lambda dna: dna.__setitem__("ai_sessions_count", dna.get("ai_sessions_count", 0) + 1)
         )
 
-        # Create session record atomically
+        # Create session record atomically with lightweight baseline (~100 B, 0 LLM tokens)
+        baseline = capture_baseline(self.store)
         session = {
             "id": f"sess_{uuid.uuid4().hex[:8]}",
             "model": model_name,
@@ -156,6 +168,8 @@ class OnboardingGate:
             "work_done": [],
             "decisions_made": [],
             "files_modified": [],
+            "diff_stat": "",
+            "baseline": baseline,
         }
 
         def _mut(data: dict) -> dict:
@@ -169,28 +183,55 @@ class OnboardingGate:
     def end_session(
         self,
         session_id: str,
-        summary: str,
+        summary: str = "",
         work_done: Optional[list] = None,
         files_modified: Optional[list] = None,
+        auto_capture: bool = True,
     ) -> dict:
         """
         End a session and log what was accomplished.
-
-        Args:
-            session_id: The session ID from start_session
-            summary: Brief summary of work done
-            work_done: List of completed work items
-            files_modified: List of files that were changed
+        When auto_capture=True, fills missing summary/files/work_done from
+        a deterministic zero-token Git + task delta.
         """
         def _mut(data: dict) -> dict:
             for s in data["sessions"]:
                 if s["id"] == session_id:
+                    baseline = s.pop("baseline", None)
                     s["ended_at"] = datetime.now().isoformat()
-                    s["summary"] = summary
-                    s["work_done"] = work_done or []
-                    s["files_modified"] = files_modified or []
+                    delta = (
+                        capture_session_delta(self.store, baseline=baseline)
+                        if auto_capture and (not summary or not files_modified or not work_done)
+                        else {}
+                    )
+                    s["summary"] = summary or str(delta.get("summary", ""))
+                    s["work_done"] = work_done if work_done else list(delta.get("work_done", []))
+                    s["files_modified"] = files_modified if files_modified else list(delta.get("files_modified", []))
+                    s["diff_stat"] = str(delta.get("diff_stat", ""))
                     return s
             raise ValueError(f"Session not found: {session_id}")
+
+        return self.store.update_sessions(_mut)
+
+    def auto_capture_commit(self, model_name: str = "git-post-commit") -> dict:
+        """Record a compact zero-token checkpoint from the latest Git commit."""
+        delta = capture_session_delta(self.store, from_last_commit=True)
+        entry = {
+            "id": f"sess_{uuid.uuid4().hex[:8]}",
+            "model": model_name,
+            "started_at": delta["captured_at"],
+            "ended_at": delta["captured_at"],
+            "summary": str(delta["summary"]),
+            "work_done": list(delta["work_done"]),
+            "decisions_made": [],
+            "files_modified": list(delta["files_modified"]),
+            "diff_stat": str(delta["diff_stat"]),
+        }
+
+        def _mut(data: dict) -> dict:
+            data["sessions"].append(entry)
+            if len(data["sessions"]) > self.MAX_SESSIONS:
+                data["sessions"] = data["sessions"][-self.MAX_SESSIONS:]
+            return entry
 
         return self.store.update_sessions(_mut)
 

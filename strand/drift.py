@@ -542,6 +542,107 @@ class DriftDetector:
             result["allowed"] = False
         return result
 
+    # ── Serena LSP Symbol-Change Gate ────────────────────────────────
+
+    def check_symbol_change(
+        self,
+        filepath: str,
+        name_path: str,
+        operation: str = "replace",
+        referencing_paths: Optional[list] = None,
+        intent: str = "",
+    ) -> dict:
+        """
+        Pre-edit gate designed for Serena LSP hooks (replace_symbol_body,
+        rename_symbol, insert_before_symbol, insert_after_symbol).
+        """
+        dna = self.store.read_dna()
+        norm_file = filepath.replace("\\", "/").lstrip("./")
+        cmp_file = norm_file.lower() if os.name == "nt" else norm_file
+        result = {
+            "filepath": norm_file,
+            "name_path": name_path,
+            "operation": operation,
+            "allowed": True,
+            "warnings": [],
+            "blocks": [],
+        }
+
+        # 1. Frozen file/folder check
+        frozen_list = dna.get("frozen_paths", [])
+        for frozen in frozen_list:
+            nf = frozen.replace("\\", "/").lstrip("./").rstrip("/")
+            cf = nf.lower() if os.name == "nt" else nf
+            if cmp_file == cf or cmp_file.startswith(cf + "/"):
+                result["blocks"].append({
+                    "type": "frozen_path",
+                    "message": f"🚫 BLOCKED: '{norm_file}' is inside frozen zone '{frozen}'.",
+                })
+                break
+
+        # 2. Hierarchical locked_spans check (Class locks Class.method; insert warns)
+        for span in dna.get("locked_spans", []):
+            sp = span["path"].replace("\\", "/").lstrip("./")
+            cp = sp.lower() if os.name == "nt" else sp
+            if cp != cmp_file:
+                continue
+            locked_sym = span["symbol"]
+            is_match = (
+                name_path == locked_sym
+                or name_path.startswith(locked_sym + ".")
+                or locked_sym.startswith(name_path + ".")
+            )
+            if is_match:
+                if operation.startswith("insert"):
+                    result["warnings"].append({
+                        "type": "adjacent_to_locked_span",
+                        "message": f"⚠️ Inserting adjacent to locked span '{sp}:{locked_sym}'.",
+                    })
+                else:
+                    result["blocks"].append({
+                        "type": "locked_span_target",
+                        "message": (
+                            f"🚫 BLOCKED: Operation '{operation}' targets locked span "
+                            f"'{sp}:{locked_sym}'."
+                        ),
+                    })
+
+        # 3. Blast-radius check on callers from Serena find_referencing_symbols
+        if operation == "rename" and referencing_paths:
+            key_files = set(dna.get("architecture", {}).get("key_files", []))
+            for ref in referencing_paths:
+                rn = str(ref).replace("\\", "/").lstrip("./")
+                rc = rn.lower() if os.name == "nt" else rn
+                for frozen in frozen_list:
+                    nf = frozen.replace("\\", "/").lstrip("./").rstrip("/")
+                    cf = nf.lower() if os.name == "nt" else nf
+                    if rc == cf or rc.startswith(cf + "/"):
+                        result["blocks"].append({
+                            "type": "frozen_caller_blast_radius",
+                            "message": f"🚫 BLOCKED: Renaming '{name_path}' affects caller in frozen zone '{rn}'.",
+                        })
+                        break
+                if Path(rn).name in key_files:
+                    result["warnings"].append({
+                        "type": "key_file_caller",
+                        "message": f"⚠️ Renaming '{name_path}' affects key file '{rn}'.",
+                    })
+
+        # 4. Locked decision conflict check
+        viol = self.decisions.check_violation(f"{operation} {norm_file}:{name_path} {intent}")
+        for v in viol.get("violations", []):
+            result["warnings"].append({
+                "type": "locked_decision_conflict",
+                "decision_id": v["decision_id"],
+                "message": f"⚠️ May conflict with locked decision: {v['decision_title']}",
+            })
+
+        if result["blocks"]:
+            result["allowed"] = False
+        severity = "critical" if result["blocks"] else ("warning" if result["warnings"] else "info")
+        self._log_drift_event("symbol_change", result, severity)
+        return result
+
     # ── Drift Log ────────────────────────────────────────────────────
 
     def get_drift_log(self, limit: int = 20) -> list:

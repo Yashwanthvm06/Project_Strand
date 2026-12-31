@@ -297,6 +297,45 @@ def test_strand_end_to_end():
         finally:
             shutil.rmtree(conc_tmp, ignore_errors=True)
 
+        # Phase 2: Auto session capture (zero-token), Serena LSP symbol-hook, and A2A handoff
+        s_auto = gate.start_session("gemini-helium")
+        ended_auto = gate.end_session(s_auto["id"])  # Empty summary -> auto-captured!
+        assert ended_auto["summary"] and isinstance(ended_auto["files_modified"], list)
+
+        # Serena LSP semantic lock (works for Go/Rust/Java/40+ langs without regex)
+        serena_entry = gen.lock_span(
+            "service.go:Auth.Login",
+            symbol_body="func (a *Auth) Login() bool {\n    return true\n}",
+            symbol_kind="Method",
+        )
+        assert serena_entry["resolver"] == "serena_lsp"
+        assert serena_entry["canonical_sha256"]
+        sym_block = drift.check_symbol_change("service.go", "Auth.Login", operation="replace")
+        assert sym_block["allowed"] is False, "Serena pre-edit gate must block locked symbol"
+        blast_block = drift.check_symbol_change(
+            "other.go", "Helper", operation="rename", referencing_paths=["src/auth/handler.go"]
+        )
+        assert blast_block["allowed"] is False, "Renaming symbol called from frozen path must block"
+
+        # A2A Handoff Artifact export, validate, tamper-reject, and ingest
+        from strand.a2a import (
+            build_agent_card,
+            export_handoff_artifact,
+            validate_handoff_artifact,
+            ingest_handoff_artifact,
+        )
+        card = build_agent_card("my-test-app")
+        assert len(card["skills"]) == 3
+        a2a_art = export_handoff_artifact(store, target_model="gpt-5")
+        ok, errs = validate_handoff_artifact(a2a_art)
+        assert ok and not errs, f"A2A artifact validation failed: {errs}"
+        ingest_res = ingest_handoff_artifact(store, a2a_art, incoming_model="gpt-5")
+        assert ingest_res["accepted"] is True
+        a2a_art["artifacts"][0]["parts"][1]["data"]["progress"]["overall_progress"] = 99.9
+        bad_ok, _ = validate_handoff_artifact(a2a_art)
+        assert not bad_ok, "Tampered A2A handoff digest must fail validation"
+
+        print("✅ Phase 2 verified: auto-capture, Serena symbol-hook, and A2A handoff artifact")
         print("✅ Frozen zones, AST/TS spans, strict DAG, pre-commit hook, and concurrent writes verified")
 
         print("\n🧬 STRAND DNA — ALL ASSERTIONS PASSED!")
@@ -333,12 +372,21 @@ if __name__ == "__main__":
             drift_r = await srv.mcp.call_tool("strand_check_drift", {"action_type": "dependency", "action_description": "add vue"})
             assert "BLOCKED" in str(drift_r)
             assert not (await srv.mcp.call_tool("strand_drift_log", {"limit": 5})).is_error
-            for uri in ["strand://project/dna", "strand://project/progress", "strand://project/decisions", "strand://project/sessions", "strand://project/onboarding"]:
+            for uri in [
+                "strand://project/dna",
+                "strand://project/progress",
+                "strand://project/decisions",
+                "strand://project/sessions",
+                "strand://project/onboarding",
+                "strand://project/agent-card",
+                "strand://project/handoff-a2a",
+            ]:
                 await srv.mcp.read_resource(uri)
+            assert len(await srv.mcp.list_tools()) == 7
             prompts = await srv.mcp.list_prompts()
             assert {p.name for p in prompts} >= {"onboard", "handoff"}
 
         asyncio.run(_verify_mcp())
-        print("✅ All 7 MCP tools & 5 MCP resources verified end-to-end!")
+        print("✅ All 7 MCP tools, 7 MCP resources & 2 prompts verified end-to-end!")
     finally:
         shutil.rmtree(tmp_mcp, ignore_errors=True)

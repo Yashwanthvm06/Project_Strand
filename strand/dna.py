@@ -302,8 +302,23 @@ class DNAGenerator:
         """Extract a function, class, method, or line range via AST/lexer."""
         return extract_span_text(filepath, symbol, content_override=content_override)
 
-    def lock_span(self, spec: str) -> dict:
-        """Lock a specific function or line range ('path/file.py:func_name') via SHA-256."""
+    @staticmethod
+    def _canonical_sha256(text: str) -> str:
+        """Whitespace-normalized hash (ignores trailing spaces / blank-line tweaks)."""
+        norm = "\n".join(line.rstrip() for line in text.strip().splitlines() if line.strip())
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+    def lock_span(
+        self,
+        spec: str,
+        symbol_body: Optional[str] = None,
+        symbol_kind: str = "",
+        resolver: Optional[str] = None,
+    ) -> dict:
+        """
+        Lock a function, class, method (e.g. 'auth.py:AuthService.login'), or line range.
+        Pass symbol_body from Serena LSP for 40+ language semantic locking without regex.
+        """
         if ":" not in spec:
             raise ValueError("Span spec must be 'filepath:symbol_or_start-end'")
         rel_path, symbol = spec.rsplit(":", 1)
@@ -311,18 +326,36 @@ class DNAGenerator:
         symbol = symbol.strip()
         if not symbol:
             raise ValueError("Invalid span symbol")
-        target = self.store.project_root / rel_path
-        if not target.is_file():
-            raise ValueError(f"File not found: {rel_path}")
-        snippet = self._extract_span_text(target, symbol)
-        digest = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
 
-        dna = self.store.read_dna()
-        spans = dna.setdefault("locked_spans", [])
-        spans[:] = [s for s in spans if not (s["path"] == rel_path and s["symbol"] == symbol)]
-        entry = {"path": rel_path, "symbol": symbol, "sha256": digest}
-        spans.append(entry)
-        self.store.write_dna(dna)
+        if symbol_body is not None:
+            snippet = symbol_body.rstrip()
+            used_resolver = resolver or "serena_lsp"
+        else:
+            target = self.store.project_root / rel_path
+            if not target.is_file():
+                raise ValueError(f"File not found: {rel_path}")
+            snippet = self._extract_span_text(target, symbol)
+            used_resolver = resolver or "ast_lexer"
+
+        digest = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
+        canon_digest = self._canonical_sha256(snippet)
+
+        entry = {
+            "path": rel_path,
+            "symbol": symbol,
+            "sha256": digest,
+            "canonical_sha256": canon_digest,
+            "resolver": used_resolver,
+        }
+        if symbol_kind:
+            entry["symbol_kind"] = symbol_kind
+
+        def _mut(dna: dict) -> None:
+            spans = dna.setdefault("locked_spans", [])
+            spans[:] = [s for s in spans if not (s["path"] == rel_path and s["symbol"] == symbol)]
+            spans.append(entry)
+
+        self.store.update_dna(_mut)
         return entry
 
     def unlock_span(self, spec: str) -> dict:

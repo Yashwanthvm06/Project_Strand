@@ -41,8 +41,9 @@ def install(
     project_root: str,
     strict: bool = False,
     force: bool = False,
+    post_commit: bool = False,
 ) -> Path:
-    """Install a Windows/POSIX-safe Git pre-commit hook enforcing Strand DNA."""
+    """Install Windows/POSIX-safe pre-commit (and optional post-commit auto-capture) hooks."""
     root = Path(project_root).resolve()
     hooks_dir = _resolve_hooks_dir(root)
     hooks_dir.mkdir(parents=True, exist_ok=True)
@@ -73,7 +74,34 @@ def install(
     hook_path.write_text(script, encoding="utf-8", newline="\n")
     if os.name != "nt":
         os.chmod(hook_path, 0o755)
+
+    if post_commit:
+        pc_path = hooks_dir / "post-commit"
+        if not pc_path.exists() or force or HOOK_MARKER in pc_path.read_text(encoding="utf-8", errors="replace"):
+            pc_script = (
+                f"#!{py_exe}\n"
+                f"{HOOK_MARKER}\n"
+                "import sys\n"
+                f"pkg_parent = {pkg_parent!r}\n"
+                "if pkg_parent not in sys.path:\n"
+                "    sys.path.insert(0, pkg_parent)\n"
+                "from strand.hook import run_capture\n"
+                f"sys.exit(run_capture({root.as_posix()!r}))\n"
+            )
+            pc_path.write_text(pc_script, encoding="utf-8", newline="\n")
+            if os.name != "nt":
+                os.chmod(pc_path, 0o755)
     return hook_path
+
+
+def run_capture(project_root: str) -> int:
+    """Zero-token Git post-commit hook: saves ~300 B commit delta to sessions.json."""
+    store = StrandStore(project_root)
+    if not store.is_initialized():
+        return 0
+    from .onboarding import OnboardingGate
+    OnboardingGate(store).auto_capture_commit()
+    return 0
 
 
 def uninstall(project_root: str) -> bool:
@@ -137,11 +165,12 @@ def main() -> None:
     parser.add_argument("--root", default=os.getcwd(), help="Project root path")
     parser.add_argument("--strict", action="store_true", help="Block on warnings as well")
     parser.add_argument("--force", action="store_true", help="Overwrite existing hook")
+    parser.add_argument("--post-commit", action="store_true", help="Also install zero-token post-commit auto-capture")
     args = parser.parse_args()
 
     if args.command == "install":
-        p = install(args.root, strict=args.strict, force=args.force)
-        print(f"Installed Strand pre-commit hook: {p}")
+        p = install(args.root, strict=args.strict, force=args.force, post_commit=args.post_commit)
+        print(f"Installed Strand pre-commit hook: {p}" + (" (+ post-commit)" if args.post_commit else ""))
     elif args.command == "uninstall":
         ok = uninstall(args.root)
         print("Removed Strand pre-commit hook." if ok else "No Strand hook to remove.")

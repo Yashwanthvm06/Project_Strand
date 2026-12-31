@@ -125,7 +125,7 @@ def strand_setup(
     if git_hook:
         from .hook import install as install_hook
         try:
-            install_hook(str(_c.store.project_root))
+            install_hook(str(_c.store.project_root), post_commit=True)
             hook_installed = True
         except (RuntimeError, FileExistsError):
             hook_installed = False
@@ -191,20 +191,27 @@ def strand_session(
         try:
             work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
             files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
-            session = _c.onboarding.end_session(session_id, summary, work_list, files_list)
-            return f"OK session ended ({session['id']}): {session['summary']} [{len(work_list)} items, {len(files_list)} files]"
+            session = _c.onboarding.end_session(session_id, summary, work_list, files_list, auto_capture=True)
+            return (
+                f"OK session ended ({session['id']}): {session['summary']} "
+                f"[{len(session['work_done'])} items, {len(session['files_modified'])} files]"
+            )
         except ValueError as e:
             return f"ERR: {e}"
 
     if action == "handoff":
+        if summary.strip().lower() == "a2a":
+            from .a2a import export_handoff_artifact
+            return _compact_json(export_handoff_artifact(_c.store, target_model=model_name))
         dna = _c.dna.get_dna()
         parts = [f"HANDOFF: {dna.get('project_name', 'Unknown')}"]
         sess_list = _c.store.read_sessions().get("sessions", [])
-        prev = [
-            s for s in sess_list[:-1]
-        ] if sess_list and sess_list[-1].get("ended_at") is None and not sess_list[-1].get("summary") else sess_list
-        if prev:
-            last = prev[-1]
+        completed_prev = [
+            s for s in sess_list
+            if s.get("ended_at") is not None or bool(s.get("summary"))
+        ]
+        if completed_prev:
+            last = completed_prev[-1]
             parts.append(f"LAST:[{last.get('model','?')}] {last.get('summary','')}")
             if last.get("files_modified"):
                 parts.append(f"FILES:{','.join(last['files_modified'][:8])}")
@@ -220,7 +227,16 @@ def strand_session(
             parts.append(f"CONSTRAINTS:{'; '.join(dna['constraints'])}")
         return "\n".join(parts)
 
-    return "ERR: action must be start|end|handoff|status"
+    if action == "ingest_handoff":
+        from .a2a import ingest_handoff_artifact
+        try:
+            payload = json.loads(summary)
+        except (json.JSONDecodeError, TypeError):
+            return "ERR: Pass valid A2A handoff JSON in 'summary'."
+        res = ingest_handoff_artifact(_c.store, payload, incoming_model=model_name)
+        return _compact_json(res)
+
+    return "ERR: action must be start|end|handoff|ingest_handoff|status"
 
 
 @mcp.tool()
@@ -444,6 +460,25 @@ def strand_check_drift(
         result = _c.drift.check_dependency_change(act, package, ecosystem=None)
     elif action_type == "architecture":
         result = _c.drift.check_architecture_change("modification", action_description)
+    elif action_type == "symbol_change":
+        try:
+            spec = json.loads(action_description)
+            result = _c.drift.check_symbol_change(
+                filepath=spec["filepath"],
+                name_path=spec["name_path"],
+                operation=spec.get("operation", "replace"),
+                referencing_paths=spec.get("referencing_paths"),
+                intent=spec.get("intent", ""),
+            )
+        except (json.JSONDecodeError, KeyError, TypeError):
+            parts = [p.strip() for p in action_description.split(":")]
+            if len(parts) < 2:
+                return "ERR: Pass JSON {filepath,name_path,operation,referencing_paths} or 'file:symbol[:op]'."
+            result = _c.drift.check_symbol_change(
+                filepath=parts[0],
+                name_path=parts[1],
+                operation=parts[2] if len(parts) > 2 else "replace",
+            )
     elif action_type == "file_change":
         # Preserve Windows drive-letter colons (e.g. 'D:\\repo\\app.py:refactor')
         if ":" in action_description and not (
@@ -513,6 +548,23 @@ def resource_onboarding() -> str:
     if not _c.store.is_initialized():
         return "not_initialized"
     return _c.onboarding.generate_onboarding()
+
+
+@mcp.resource("strand://project/agent-card")
+def resource_agent_card() -> str:
+    """A2A-compatible AgentCard JSON."""
+    from .a2a import build_agent_card
+    name = _c.dna.get_dna().get("project_name", "") if _c.store.is_initialized() else ""
+    return _compact_json(build_agent_card(name))
+
+
+@mcp.resource("strand://project/handoff-a2a")
+def resource_handoff_a2a() -> str:
+    """A2A Task+Artifact handoff JSON (strand.a2a.handoff/v1)."""
+    if not _c.store.is_initialized():
+        return '{"error":"not_initialized"}'
+    from .a2a import export_handoff_artifact
+    return _compact_json(export_handoff_artifact(_c.store))
 
 
 @mcp.prompt()
