@@ -111,13 +111,14 @@ class OnboardingGate:
             except (IOError, json.JSONDecodeError):
                 pass
 
-        # Show the most recent PREVIOUS session (skip the newly-started empty one)
+        # Show the most recent completed/summarized PREVIOUS session (skip crashed/un-ended ones)
         sess_list = sessions.get("sessions", [])
-        prev_sessions = [
-            s for s in sess_list[:-1]
-        ] if sess_list and sess_list[-1].get("ended_at") is None and not sess_list[-1].get("summary") else sess_list
-        if prev_sessions:
-            last = prev_sessions[-1]
+        completed_sessions = [
+            s for s in sess_list
+            if s.get("ended_at") is not None or bool(s.get("summary"))
+        ]
+        if completed_sessions:
+            last = completed_sessions[-1]
             model = last.get("model", "Unknown")
             started = last.get("started_at", "")[:16]
             summary = last.get("summary") or "In progress"
@@ -140,13 +141,12 @@ class OnboardingGate:
         Args:
             model_name: Which AI model is working (claude, gemini, gpt, etc.)
         """
-        # Increment session count in DNA
-        dna = self.store.read_dna()
-        dna["ai_sessions_count"] = dna.get("ai_sessions_count", 0) + 1
-        self.store.write_dna(dna)
+        # Increment session count atomically
+        self.store.update_dna(
+            lambda dna: dna.__setitem__("ai_sessions_count", dna.get("ai_sessions_count", 0) + 1)
+        )
 
-        # Create session record
-        sessions = self.store.read_sessions()
+        # Create session record atomically
         session = {
             "id": f"sess_{uuid.uuid4().hex[:8]}",
             "model": model_name,
@@ -157,12 +157,14 @@ class OnboardingGate:
             "decisions_made": [],
             "files_modified": [],
         }
-        sessions["sessions"].append(session)
-        if len(sessions["sessions"]) > self.MAX_SESSIONS:
-            sessions["sessions"] = sessions["sessions"][-self.MAX_SESSIONS:]
-        self.store.write_sessions(sessions)
 
-        return session
+        def _mut(data: dict) -> dict:
+            data["sessions"].append(session)
+            if len(data["sessions"]) > self.MAX_SESSIONS:
+                data["sessions"] = data["sessions"][-self.MAX_SESSIONS:]
+            return session
+
+        return self.store.update_sessions(_mut)
 
     def end_session(
         self,
@@ -180,16 +182,17 @@ class OnboardingGate:
             work_done: List of completed work items
             files_modified: List of files that were changed
         """
-        sessions = self.store.read_sessions()
-        for s in sessions["sessions"]:
-            if s["id"] == session_id:
-                s["ended_at"] = datetime.now().isoformat()
-                s["summary"] = summary
-                s["work_done"] = work_done or []
-                s["files_modified"] = files_modified or []
-                self.store.write_sessions(sessions)
-                return s
-        raise ValueError(f"Session not found: {session_id}")
+        def _mut(data: dict) -> dict:
+            for s in data["sessions"]:
+                if s["id"] == session_id:
+                    s["ended_at"] = datetime.now().isoformat()
+                    s["summary"] = summary
+                    s["work_done"] = work_done or []
+                    s["files_modified"] = files_modified or []
+                    return s
+            raise ValueError(f"Session not found: {session_id}")
+
+        return self.store.update_sessions(_mut)
 
     def get_last_session(self) -> Optional[dict]:
         """Get the most recent session record."""

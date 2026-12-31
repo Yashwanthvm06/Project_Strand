@@ -176,10 +176,15 @@ class DriftDetector:
                     ),
                 })
 
-                # Check if the new package is a competing framework
-                current_frameworks = dna.get("tech_stack", {}).get("frameworks", [])
+                # Check if the new package is a competing framework or database
+                tech = dna.get("tech_stack", {})
+                current_stack = (
+                    tech.get("frameworks", [])
+                    + tech.get("databases", [])
+                    + tech.get("tools", [])
+                )
                 competing = self._check_competing_framework(
-                    package_name, current_frameworks
+                    package_name, current_stack
                 )
                 if competing:
                     result["blocks"].append({
@@ -291,11 +296,11 @@ class DriftDetector:
 
     # ── Git-Aware Drift Audit ────────────────────────────────────────
 
-    def audit_git_changes(self) -> dict:
+    def audit_git_changes(self, staged_only: bool = False) -> dict:
         """
-        Inspect uncommitted Git changes (working tree + staged) to catch drift
-        after edits happen — e.g. modified key/config files or newly added
-        competing dependencies in package.json / requirements.txt.
+        Inspect Git changes to catch drift:
+          - staged_only=False (default): working tree + untracked (-uall)
+          - staged_only=True (pre-commit hook): staged index only (git diff --cached & git show :<path>)
         """
         root = str(self.store.project_root)
         result = {
@@ -307,8 +312,13 @@ class DriftDetector:
         }
 
         try:
+            cmd = (
+                ["git", "diff", "--cached", "--name-status"]
+                if staged_only
+                else ["git", "status", "--porcelain", "-uall"]
+            )
             status_proc = subprocess.run(
-                ["git", "status", "--porcelain", "-uall"],
+                cmd,
                 cwd=root,
                 capture_output=True,
                 text=True,
@@ -334,13 +344,24 @@ class DriftDetector:
 
         result["is_git_repo"] = True
         changed_files = []
+        deleted_files = set()
         for line in status_proc.stdout.splitlines():
-            if len(line) > 3:
-                path = line[3:].strip().strip('"')
-                if " -> " in path:
-                    path = path.split(" -> ")[-1]
-                if not path.startswith(".strand"):
-                    changed_files.append(path)
+            if staged_only:
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    st_code = parts[0].strip()
+                    path = parts[-1].strip().strip('"')
+                    if not path.startswith(".strand"):
+                        changed_files.append(path)
+                        if st_code.startswith("D"):
+                            deleted_files.add(path)
+            else:
+                if len(line) > 3:
+                    path = line[3:].strip().strip('"')
+                    if " -> " in path:
+                        path = path.split(" -> ")[-1]
+                    if not path.startswith(".strand"):
+                        changed_files.append(path)
 
         result["modified_files"] = changed_files
         if not changed_files:
@@ -350,16 +371,25 @@ class DriftDetector:
         for filepath in changed_files:
             fc = self.check_file_change(filepath, "git_audit uncommitted edit", log_event=False)
             result["warnings"].extend(fc.get("warnings", []))
-            result["blocks"].extend(fc.get("blocks", []))
+            if not staged_only:
+                result["blocks"].extend(fc.get("blocks", []))
+            else:
+                # For staged_only, keep frozen_path blocks here; span blocks come from index below
+                result["blocks"].extend(b for b in fc.get("blocks", []) if b.get("type") == "frozen_path")
 
-        # Inspect added dependencies in package.json / requirements.txt
+        # Inspect added & removed dependencies in manifests
         dep_files = [
             f for f in changed_files
-            if Path(f).name in ("package.json", "requirements.txt")
+            if Path(f).name in ("package.json", "requirements.txt", "pyproject.toml")
         ]
         for dep_file in dep_files:
+            diff_cmd = (
+                ["git", "diff", "--cached", "--unified=0", "--", dep_file]
+                if staged_only
+                else ["git", "diff", "HEAD", "--unified=0", "--", dep_file]
+            )
             diff_proc = subprocess.run(
-                ["git", "diff", "HEAD", "--unified=0", "--", dep_file],
+                diff_cmd,
                 cwd=root,
                 capture_output=True,
                 text=True,
@@ -368,7 +398,8 @@ class DriftDetector:
             if diff_proc.returncode != 0:
                 continue
 
-            ecosystem = "node" if Path(dep_file).name == "package.json" else "python"
+            fname = Path(dep_file).name
+            ecosystem = "node" if fname == "package.json" else "python"
             removed_pkgs = set()
             added_pkgs = []
             for diff_line in diff_proc.stdout.splitlines():
@@ -380,9 +411,13 @@ class DriftDetector:
                     continue
                 raw = diff_line[1:].strip()
                 pkg_name = None
-                if ecosystem == "node":
+                if fname == "package.json":
                     m = re.match(r'^"([^"]+)":\s*"', raw)
                     if m and m.group(1) not in ("name", "version", "description", "scripts"):
+                        pkg_name = m.group(1)
+                elif fname == "pyproject.toml":
+                    m = re.match(r'^["\']([A-Za-z0-9_.\-]+)', raw)
+                    if m:
                         pkg_name = m.group(1)
                 else:
                     if raw and not raw.startswith("#"):
@@ -402,8 +437,17 @@ class DriftDetector:
                 result["warnings"].extend(dep_check.get("warnings", []))
                 result["blocks"].extend(dep_check.get("blocks", []))
 
-        # Verify any SHA-256 locked code spans (deduplicating against per-file checks)
-        span_check = self.check_span_locks()
+            # Check removed approved dependencies
+            for pkg_name in (removed_pkgs - set(added_pkgs)):
+                dep_check = self.check_dependency_change("remove", pkg_name, ecosystem, log_event=False)
+                result["warnings"].extend(dep_check.get("warnings", []))
+                result["blocks"].extend(dep_check.get("blocks", []))
+
+        # Verify any SHA-256 locked code spans (from git index when staged_only=True)
+        span_check = self.check_span_locks(
+            from_index=staged_only,
+            deleted_paths=deleted_files if staged_only else None,
+        )
         seen_blocks = {(b.get("type"), b.get("message")) for b in result["blocks"]}
         for b in span_check.get("blocks", []):
             key = (b.get("type"), b.get("message"))
@@ -419,8 +463,13 @@ class DriftDetector:
         self._log_drift_event("git_audit", result, severity)
         return result
 
-    def check_span_locks(self, target_path: Optional[str] = None) -> dict:
-        """Verify SHA-256 hashes of locked functions/spans (all or for one file)."""
+    def check_span_locks(
+        self,
+        target_path: Optional[str] = None,
+        from_index: bool = False,
+        deleted_paths: Optional[set] = None,
+    ) -> dict:
+        """Verify SHA-256 hashes of locked functions/spans (disk or git index)."""
         from .dna import DNAGenerator
 
         dna = self.store.read_dna()
@@ -437,16 +486,43 @@ class DriftDetector:
             return result
 
         gen = DNAGenerator(self.store)
+        root = str(self.store.project_root)
         for span in spans:
-            fpath = self.store.project_root / span["path"]
-            if not fpath.is_file():
+            rel = span["path"].replace("\\", "/").lstrip("./")
+            fpath = self.store.project_root / rel
+            content_override = None
+
+            if from_index:
+                if deleted_paths and rel in deleted_paths:
+                    result["blocks"].append({
+                        "type": "locked_span_missing",
+                        "message": f"🚫 BLOCKED: Staged deletion of '{span['path']}' removes locked span '{span['symbol']}'.",
+                    })
+                    continue
+                show_proc = subprocess.run(
+                    ["git", "show", f":{rel}"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if show_proc.returncode == 0:
+                    content_override = show_proc.stdout
+                elif not fpath.is_file():
+                    result["blocks"].append({
+                        "type": "locked_span_missing",
+                        "message": f"🚫 BLOCKED: File '{span['path']}' containing locked span '{span['symbol']}' is missing.",
+                    })
+                    continue
+            elif not fpath.is_file():
                 result["blocks"].append({
                     "type": "locked_span_missing",
                     "message": f"🚫 BLOCKED: File '{span['path']}' containing locked span '{span['symbol']}' is missing.",
                 })
                 continue
+
             try:
-                snippet = gen._extract_span_text(fpath, span["symbol"])
+                snippet = gen._extract_span_text(fpath, span["symbol"], content_override=content_override)
                 digest = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
                 if digest != span["sha256"]:
                     result["blocks"].append({
@@ -524,7 +600,6 @@ class DriftDetector:
         severity: str = "info",
     ):
         """Log a drift event to the drift log file."""
-        data = self.store.read_drift_log()
         event = {
             "id": f"drift_{uuid.uuid4().hex[:8]}",
             "event_type": event_type,
@@ -534,20 +609,19 @@ class DriftDetector:
                 "allowed": details.get("allowed", True),
                 "warnings": details.get("warnings", []),
                 "blocks": details.get("blocks", []),
-                # Include identifying info without full nested data
                 "filepath": details.get("filepath"),
                 "package": details.get("package"),
                 "action": details.get("action"),
                 "change_type": details.get("change_type"),
             },
         }
-        data["drift_events"].append(event)
 
-        # Keep only last MAX_DRIFT_EVENTS events to bound RAM/disk
-        if len(data["drift_events"]) > self.MAX_DRIFT_EVENTS:
-            data["drift_events"] = data["drift_events"][-self.MAX_DRIFT_EVENTS:]
+        def _mut(data: dict) -> None:
+            data["drift_events"].append(event)
+            if len(data["drift_events"]) > self.MAX_DRIFT_EVENTS:
+                data["drift_events"] = data["drift_events"][-self.MAX_DRIFT_EVENTS:]
 
-        self.store.write_drift_log(data)
+        self.store.update_drift_log(_mut)
 
     def _check_competing_framework(
         self,
@@ -593,11 +667,18 @@ class DriftDetector:
             "fastapi": "FastAPI", "flask": "Flask", "django": "Django",
             "next": "Next.js", "nuxt": "Nuxt", "remix": "Remix",
             "@sveltejs/kit": "SvelteKit", "astro": "Astro",
+            "tailwindcss": "Tailwind CSS", "bootstrap": "Bootstrap", "bulma": "Bulma",
             "prisma": "Prisma ORM", "@prisma/client": "Prisma ORM",
             "sequelize": "Sequelize ORM", "typeorm": "TypeORM",
-            "drizzle-orm": "Drizzle ORM",
-            "jest": "Jest", "vitest": "Vitest",
+            "drizzle-orm": "Drizzle ORM", "knex": "Knex.js",
+            "sqlalchemy": "SQLAlchemy", "tortoise-orm": "Tortoise ORM", "peewee": "Peewee ORM",
+            "pg": "PostgreSQL", "psycopg2": "PostgreSQL", "psycopg2-binary": "PostgreSQL",
+            "mysql": "MySQL", "mysql2": "MySQL",
+            "sqlite3": "SQLite", "better-sqlite3": "SQLite",
+            "pymongo": "MongoDB", "mongoose": "MongoDB", "mongodb": "MongoDB",
+            "jest": "Jest", "vitest": "Vitest", "mocha": "Mocha",
             "webpack": "Webpack", "vite": "Vite", "rollup": "Rollup",
+            "esbuild": "esbuild", "parcel": "Parcel",
         }
 
         new_framework = package_to_framework.get(package_name.lower())

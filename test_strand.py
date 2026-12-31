@@ -241,11 +241,63 @@ def test_strand_end_to_end():
         pt.update_task(t_docs["id"], "completed", completed_by="claude")
         pt.update_task(t_after_docs["id"], "completed", completed_by="claude")
         ms4 = pt.add_milestone("Polish", "Final checks", [])
-        t_dep = pt.add_task(ms4["id"], "Step 2 (blocked)", depends_on=["nonexistent_or_pending"])
         t_free = pt.add_task(ms4["id"], "Step 1 (unblocked)")
+        t_dep = pt.add_task(ms4["id"], "Step 2 (blocked)", depends_on=[t_free["id"]])
         assert pt.get_next_task()["id"] == t_free["id"]
         assert t_dep["id"] != t_free["id"]
-        print("✅ Frozen zones, STRAND.md sync, offline search, and task dependencies verified")
+
+        # Strict DAG checks: unknown dep, cycle, premature completion
+        try:
+            pt.add_task(ms4["id"], "Bad dep", depends_on=["task_doesnotexist"])
+            raise AssertionError("Unknown depends_on must raise ValueError")
+        except ValueError:
+            pass
+        try:
+            pt.update_task(t_dep["id"], "completed", completed_by="claude")
+            raise AssertionError("Completing task before prerequisite must raise ValueError")
+        except ValueError:
+            pass
+
+        # Python AST stacked decorator + TS class method span locks
+        dec_py = os.path.join(tmp, "decorated.py")
+        with open(dec_py, "w", encoding="utf-8") as f:
+            f.write(
+                "from functools import lru_cache\n\n"
+                "@lru_cache(maxsize=8)\n"
+                "def cached_calc(x: int) -> int:\n"
+                '    """Doc\ncol0 line\n"""\n'
+                "    return x * 2\n"
+            )
+        entry_dec = gen.lock_span("decorated.py:cached_calc")
+        assert "@lru_cache" in gen._extract_span_text(Path(dec_py) if False else (store.project_root / "decorated.py"), "cached_calc")
+        assert entry_dec["sha256"]
+
+        # Real git pre-commit hook enforcement (blocks commit when locked span tampered)
+        from strand.hook import install as install_hook
+        install_hook(tmp)
+        subprocess.run(["git", "add", "auth.py", "decorated.py"], cwd=tmp, check=True, capture_output=True)
+        bad_commit = subprocess.run(
+            ["git", "commit", "-m", "should be blocked by strand hook"],
+            cwd=tmp,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_commit.returncode != 0, "Git pre-commit hook must block tampered locked span!"
+
+        # 20-thread concurrent RMW stress test (0 lost updates)
+        from concurrent.futures import ThreadPoolExecutor
+        conc_tmp = tempfile.mkdtemp(prefix="strand_conc_")
+        try:
+            cs = StrandStore(conc_tmp)
+            cs.initialize()
+            cd = DecisionLock(cs)
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                list(pool.map(lambda idx: cd.add_decision(f"D{idx}", f"Desc {idx}", "stack", locked=True), range(40)))
+            assert len(cd.list_decisions()) == 40, "Concurrent RMW must lose 0 updates"
+        finally:
+            shutil.rmtree(conc_tmp, ignore_errors=True)
+
+        print("✅ Frozen zones, AST/TS spans, strict DAG, pre-commit hook, and concurrent writes verified")
 
         print("\n🧬 STRAND DNA — ALL ASSERTIONS PASSED!")
 

@@ -30,7 +30,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "mcp>=1.0.0",
+    "mcp>=2.0.0",
 ]
 
 [project.scripts]

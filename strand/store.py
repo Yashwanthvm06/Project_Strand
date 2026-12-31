@@ -1,24 +1,54 @@
 """
-🧬 Strand DNA — File Storage Adapter
-Implements StrandStorePort with mtime-aware caching to minimize
-repeated JSON parsing and transient RAM allocations.
+🧬 Strand DNA — Atomic, Concurrency-Safe File Storage Adapter
+Implements StrandStorePort with:
+  - Per-directory reentrant thread lock + cross-process OS file lock (.strand.lock)
+  - Atomic temp-file + os.replace() writes (never truncates live JSON or STRAND.md)
+  - Mtime+size read cache with deepcopy isolation
+  - Transactional update_* helpers for race-free read-modify-write cycles
 """
 
-import json
+from contextlib import contextmanager
+import copy
 from datetime import datetime
+import json
+import os
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+import random
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+_DIR_LOCKS_GUARD = threading.Lock()
+_DIR_LOCKS: Dict[str, Tuple[threading.RLock, Dict[str, Any]]] = {}
+
+
+def _get_dir_lock(strand_dir: Path) -> Tuple[threading.RLock, Dict[str, Any]]:
+    key = str(strand_dir.resolve())
+    with _DIR_LOCKS_GUARD:
+        entry = _DIR_LOCKS.get(key)
+        if entry is None:
+            entry = (threading.RLock(), {"depth": 0, "fd": None})
+            _DIR_LOCKS[key] = entry
+        return entry
 
 
 class StrandStore:
     """
     Manages the .strand/ directory within a project root.
-    Uses __slots__ and an mtime-checked cache to keep RAM minimal.
+    Uses __slots__, atomic os.replace() writes, and OS file locking.
     """
 
     __slots__ = ("project_root", "strand_dir", "_cache")
 
     STRAND_DIR = ".strand"
+    LOCK_FILE = ".strand.lock"
     DNA_FILE = "project_dna.json"
     DECISIONS_FILE = "decisions.json"
     PROGRESS_FILE = "progress.json"
@@ -28,25 +58,84 @@ class StrandStore:
     def __init__(self, project_root: Optional[str] = None):
         self.project_root = Path(project_root) if project_root else Path.cwd()
         self.strand_dir = self.project_root / self.STRAND_DIR
-        self._cache: Dict[str, Tuple[int, dict]] = {}
+        self._cache: Dict[str, Tuple[int, int, dict]] = {}
+
+    @contextmanager
+    def locked(self, timeout: float = 15.0) -> Iterator[None]:
+        """Acquire both in-process RLock and cross-process OS lock on .strand.lock."""
+        self.strand_dir.mkdir(parents=True, exist_ok=True)
+        rlock, state = _get_dir_lock(self.strand_dir)
+        with rlock:
+            if state["depth"] == 0:
+                state["fd"] = self._acquire_os_lock(self.strand_dir / self.LOCK_FILE, timeout)
+            state["depth"] += 1
+            try:
+                yield
+            finally:
+                state["depth"] -= 1
+                if state["depth"] == 0:
+                    fd = state["fd"]
+                    state["fd"] = None
+                    if fd is not None:
+                        self._release_os_lock(fd)
+
+    def _acquire_os_lock(self, lock_path: Path, timeout: float) -> int:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+        deadline = time.monotonic() + timeout
+        delay = 0.0005
+        try:
+            if os.name == "nt":
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                while True:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        return fd
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Timed out waiting for Strand lock: {lock_path}")
+                        time.sleep(delay + random.uniform(0, delay))
+                        delay = min(delay * 1.5, 0.02)
+            else:
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        return fd
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Timed out waiting for Strand lock: {lock_path}")
+                        time.sleep(delay + random.uniform(0, delay))
+                        delay = min(delay * 1.5, 0.02)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _release_os_lock(self, fd: int) -> None:
+        try:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def initialize(self) -> None:
-        """Create the .strand/ directory and all initial data files."""
-        self.strand_dir.mkdir(parents=True, exist_ok=True)
-        self._cache.clear()
-
-        defaults = {
-            self.DNA_FILE: self._default_dna(),
-            self.DECISIONS_FILE: {"decisions": []},
-            self.PROGRESS_FILE: {"milestones": [], "overall_progress": 0.0},
-            self.SESSIONS_FILE: {"sessions": []},
-            self.DRIFT_LOG_FILE: {"drift_events": []},
-        }
-
-        for filename, default_data in defaults.items():
-            filepath = self.strand_dir / filename
-            if not filepath.exists():
-                self._write(filepath, default_data)
+        """Create the .strand/ directory and all initial data files atomically."""
+        with self.locked():
+            self._cache.clear()
+            defaults = {
+                self.DNA_FILE: self._default_dna(),
+                self.DECISIONS_FILE: {"decisions": []},
+                self.PROGRESS_FILE: {"milestones": [], "overall_progress": 0.0},
+                self.SESSIONS_FILE: {"sessions": []},
+                self.DRIFT_LOG_FILE: {"drift_events": []},
+            }
+            for filename, default_data in defaults.items():
+                filepath = self.strand_dir / filename
+                if not filepath.exists():
+                    self._write_unlocked(filepath, default_data)
 
     def is_initialized(self) -> bool:
         """Check if Strand has been initialized for this project."""
@@ -58,9 +147,19 @@ class StrandStore:
         return self._read(self.strand_dir / self.DNA_FILE)
 
     def write_dna(self, data: dict) -> None:
-        data["last_updated"] = datetime.now().isoformat()
-        self._write(self.strand_dir / self.DNA_FILE, data)
-        self.sync_markdown(dna=data)
+        with self.locked():
+            data["last_updated"] = datetime.now().isoformat()
+            self._write_unlocked(self.strand_dir / self.DNA_FILE, data)
+            self.sync_markdown(dna=data)
+
+    def update_dna(self, mutator: Callable[[dict], Any]) -> dict:
+        with self.locked():
+            data = self._read_unlocked(self.strand_dir / self.DNA_FILE)
+            mutator(data)
+            data["last_updated"] = datetime.now().isoformat()
+            self._write_unlocked(self.strand_dir / self.DNA_FILE, data)
+            self.sync_markdown(dna=data)
+            return copy.deepcopy(data)
 
     # ── Decisions ────────────────────────────────────────────────────
 
@@ -68,8 +167,17 @@ class StrandStore:
         return self._read(self.strand_dir / self.DECISIONS_FILE)
 
     def write_decisions(self, data: dict) -> None:
-        self._write(self.strand_dir / self.DECISIONS_FILE, data)
-        self.sync_markdown(decisions_data=data)
+        with self.locked():
+            self._write_unlocked(self.strand_dir / self.DECISIONS_FILE, data)
+            self.sync_markdown(decisions_data=data)
+
+    def update_decisions(self, mutator: Callable[[dict], Any]) -> Any:
+        with self.locked():
+            data = self._read_unlocked(self.strand_dir / self.DECISIONS_FILE)
+            res = mutator(data)
+            self._write_unlocked(self.strand_dir / self.DECISIONS_FILE, data)
+            self.sync_markdown(decisions_data=data)
+            return copy.deepcopy(res)
 
     # ── Progress ─────────────────────────────────────────────────────
 
@@ -77,8 +185,17 @@ class StrandStore:
         return self._read(self.strand_dir / self.PROGRESS_FILE)
 
     def write_progress(self, data: dict) -> None:
-        self._write(self.strand_dir / self.PROGRESS_FILE, data)
-        self.sync_markdown(progress=data)
+        with self.locked():
+            self._write_unlocked(self.strand_dir / self.PROGRESS_FILE, data)
+            self.sync_markdown(progress=data)
+
+    def update_progress(self, mutator: Callable[[dict], Any]) -> Any:
+        with self.locked():
+            data = self._read_unlocked(self.strand_dir / self.PROGRESS_FILE)
+            res = mutator(data)
+            self._write_unlocked(self.strand_dir / self.PROGRESS_FILE, data)
+            self.sync_markdown(progress=data)
+            return copy.deepcopy(res)
 
     # ── Sessions ─────────────────────────────────────────────────────
 
@@ -86,7 +203,15 @@ class StrandStore:
         return self._read(self.strand_dir / self.SESSIONS_FILE)
 
     def write_sessions(self, data: dict) -> None:
-        self._write(self.strand_dir / self.SESSIONS_FILE, data)
+        with self.locked():
+            self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, data)
+
+    def update_sessions(self, mutator: Callable[[dict], Any]) -> Any:
+        with self.locked():
+            data = self._read_unlocked(self.strand_dir / self.SESSIONS_FILE)
+            res = mutator(data)
+            self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, data)
+            return copy.deepcopy(res)
 
     # ── Drift Log ────────────────────────────────────────────────────
 
@@ -94,7 +219,15 @@ class StrandStore:
         return self._read(self.strand_dir / self.DRIFT_LOG_FILE)
 
     def write_drift_log(self, data: dict) -> None:
-        self._write(self.strand_dir / self.DRIFT_LOG_FILE, data)
+        with self.locked():
+            self._write_unlocked(self.strand_dir / self.DRIFT_LOG_FILE, data)
+
+    def update_drift_log(self, mutator: Callable[[dict], Any]) -> Any:
+        with self.locked():
+            data = self._read_unlocked(self.strand_dir / self.DRIFT_LOG_FILE)
+            res = mutator(data)
+            self._write_unlocked(self.strand_dir / self.DRIFT_LOG_FILE, data)
+            return copy.deepcopy(res)
 
     # ── Human-Readable Markdown Sync ─────────────────────────────────
 
@@ -104,87 +237,119 @@ class StrandStore:
         decisions_data: Optional[dict] = None,
         progress: Optional[dict] = None,
     ) -> None:
-        """
-        Sync .strand/STRAND.md using already-loaded dicts when available
-        to avoid redundant disk reads and JSON allocations.
-        """
+        """Atomically sync .strand/STRAND.md inside the directory lock."""
         if not self.is_initialized():
             return
-        try:
-            dna = dna if dna is not None else self.read_dna()
-            decisions = (
-                decisions_data if decisions_data is not None else self.read_decisions()
-            ).get("decisions", [])
-            progress = progress if progress is not None else self.read_progress()
-        except (IOError, json.JSONDecodeError):
-            return
+        with self.locked():
+            try:
+                dna = dna if dna is not None else self._read_unlocked(self.strand_dir / self.DNA_FILE)
+                decisions = (
+                    decisions_data
+                    if decisions_data is not None
+                    else self._read_unlocked(self.strand_dir / self.DECISIONS_FILE)
+                ).get("decisions", [])
+                progress = progress if progress is not None else self._read_unlocked(self.strand_dir / self.PROGRESS_FILE)
+            except (IOError, json.JSONDecodeError):
+                return
 
-        lines = [
-            f"# 🧬 {dna.get('project_name') or 'Strand Project'}",
-            "",
-            f"- **Approved:** {'Yes' if dna.get('approved_by_user') else 'No'} | **Phase:** {dna.get('current_phase') or 'unset'} | **Progress:** {progress.get('overall_progress', 0):.1f}%",
-        ]
-        if dna.get("problem_statement"):
-            lines.append(f"- **Problem:** {dna['problem_statement']}")
-        if dna.get("proposed_solution"):
-            lines.append(f"- **Solution:** {dna['proposed_solution']}")
+            lines = [
+                f"# 🧬 {dna.get('project_name') or 'Strand Project'}",
+                "",
+                f"- **Approved:** {'Yes' if dna.get('approved_by_user') else 'No'} | **Phase:** {dna.get('current_phase') or 'unset'} | **Progress:** {progress.get('overall_progress', 0):.1f}%",
+            ]
+            if dna.get("problem_statement"):
+                lines.append(f"- **Problem:** {dna['problem_statement']}")
+            if dna.get("proposed_solution"):
+                lines.append(f"- **Solution:** {dna['proposed_solution']}")
 
-        stack = dna.get("tech_stack", {})
-        stack_items = stack.get("languages", []) + stack.get("frameworks", []) + stack.get("databases", [])
-        if stack_items:
-            lines.append(f"- **Stack:** {', '.join(stack_items)}")
-        if dna.get("frozen_paths"):
-            lines.append(f"- **Frozen Paths:** {', '.join(dna['frozen_paths'])}")
+            stack = dna.get("tech_stack", {})
+            stack_items = stack.get("languages", []) + stack.get("frameworks", []) + stack.get("databases", [])
+            if stack_items:
+                lines.append(f"- **Stack:** {', '.join(stack_items)}")
+            if dna.get("frozen_paths"):
+                lines.append(f"- **Frozen Paths:** {', '.join(dna['frozen_paths'])}")
 
-        locked = [d for d in decisions if d.get("locked")]
-        if locked:
-            lines.extend(["", "## 🔒 Locked Decisions"])
-            for d in locked:
-                lines.append(f"- **[{d['category']}] {d['title']}:** {d['description']}")
+            locked = [d for d in decisions if d.get("locked")]
+            if locked:
+                lines.extend(["", "## 🔒 Locked Decisions"])
+                for d in locked:
+                    lines.append(f"- **[{d['category']}] {d['title']}:** {d['description']}")
 
-        milestones = progress.get("milestones", [])
-        if milestones:
-            lines.extend(["", "## 📊 Milestones"])
-            for i, ms in enumerate(milestones, 1):
-                icon = "✅" if ms["status"] == "completed" else ("🔶" if ms["status"] == "in_progress" else "⬜")
-                lines.append(f"### {icon} {i}. {ms['title']}")
-                for t in ms.get("tasks", []):
-                    t_icon = "✅" if t["status"] == "completed" else ("🔶" if t["status"] == "in_progress" else "⬜")
-                    lines.append(f"- {t_icon} `{t['id']}` {t['title']}")
+            milestones = progress.get("milestones", [])
+            if milestones:
+                lines.extend(["", "## 📊 Milestones"])
+                for i, ms in enumerate(milestones, 1):
+                    icon = "✅" if ms["status"] == "completed" else ("🔶" if ms["status"] == "in_progress" else "⬜")
+                    lines.append(f"### {icon} {i}. {ms['title']}")
+                    for t in ms.get("tasks", []):
+                        t_icon = "✅" if t["status"] == "completed" else ("🔶" if t["status"] == "in_progress" else "⬜")
+                        lines.append(f"- {t_icon} `{t['id']}` {t['title']}")
 
-        with open(self.strand_dir / "STRAND.md", "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+            self._atomic_write_text(self.strand_dir / "STRAND.md", "\n".join(lines) + "\n")
 
     # ── Internals ────────────────────────────────────────────────────
 
     def _read(self, filepath: Path) -> dict:
-        """Read and parse a JSON file with mtime-based cache validation."""
+        with self.locked():
+            return copy.deepcopy(self._read_unlocked(filepath))
+
+    def _read_unlocked(self, filepath: Path) -> dict:
         key = filepath.name
         try:
-            mtime_ns = filepath.stat().st_mtime_ns
+            st = filepath.stat()
+            sig = (st.st_mtime_ns, st.st_size)
         except OSError:
-            mtime_ns = -1
+            sig = (-1, -1)
 
         cached = self._cache.get(key)
-        if cached is not None and cached[0] == mtime_ns:
-            return cached[1]
+        if cached is not None and (cached[0], cached[1]) == sig:
+            return cached[2]
 
         with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
-        self._cache[key] = (mtime_ns, data)
+        try:
+            st2 = filepath.stat()
+            self._cache[key] = (st2.st_mtime_ns, st2.st_size, data)
+        except OSError:
+            self._cache.pop(key, None)
         return data
 
-    def _write(self, filepath: Path, data: dict) -> None:
-        """Write compact JSON to disk and refresh the mtime cache."""
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, separators=(",", ":"), ensure_ascii=False)
+    def _write_unlocked(self, filepath: Path, data: dict) -> None:
+        payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+        self._atomic_write_text(filepath, payload)
         try:
-            self._cache[filepath.name] = (filepath.stat().st_mtime_ns, data)
+            st = filepath.stat()
+            self._cache[filepath.name] = (st.st_mtime_ns, st.st_size, copy.deepcopy(data))
         except OSError:
             self._cache.pop(filepath.name, None)
 
+    def _atomic_write_text(self, filepath: Path, content: str) -> None:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(filepath.parent),
+            prefix=f".{filepath.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(content)
+                f.flush()
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_name, filepath)
+                    return
+                except PermissionError:
+                    if attempt == 7:
+                        raise
+                    time.sleep(0.002 * (attempt + 1))
+        except BaseException:
+            try:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
     def _default_dna(self) -> dict:
-        """Return the default empty DNA structure."""
         return {
             "strand_version": "1.0.0",
             "project_name": "",

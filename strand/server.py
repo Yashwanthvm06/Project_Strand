@@ -104,8 +104,9 @@ def strand_setup(
     proposed_solution: str = "",
     rescan: bool = False,
     auto_rules: bool = False,
+    git_hook: bool = False,
 ) -> str:
-    """Initialize Strand DNA or rescan stack/structure (auto_rules=True adds CLAUDE.md/.cursorrules)."""
+    """Initialize Strand DNA or rescan stack/structure (git_hook=True installs pre-commit enforcement)."""
     if rescan:
         if not _c.store.is_initialized():
             return "ERR: Not initialized. Run strand_setup(rescan=False) first."
@@ -120,6 +121,14 @@ def strand_setup(
     _c.store.initialize()
     dna = _c.dna.generate_dna(project_name, problem_statement, proposed_solution)
     rules_written = _c.dna.write_client_rules() if auto_rules else []
+    hook_installed = False
+    if git_hook:
+        from .hook import install as install_hook
+        try:
+            install_hook(str(_c.store.project_root))
+            hook_installed = True
+        except (RuntimeError, FileExistsError):
+            hook_installed = False
     ts = dna["tech_stack"]
     return _compact_json(
         {
@@ -130,6 +139,7 @@ def strand_setup(
             "db": ts["databases"],
             "tools": ts["tools"],
             "rules_written": rules_written,
+            "git_hook": hook_installed,
         }
     )
 
@@ -425,15 +435,26 @@ def strand_check_drift(
         result = _c.drift.audit_git_changes()
     elif action_type == "dependency":
         parts = action_description.strip().split(maxsplit=1)
-        act = parts[0] if parts else "add"
-        package = parts[1] if len(parts) > 1 else action_description
+        if len(parts) == 2 and parts[0].lower() in ("add", "remove"):
+            act, package = parts[0].lower(), parts[1]
+        elif len(parts) == 1 and parts[0]:
+            act, package = "add", parts[0]
+        else:
+            return "ERR: Provide '<add|remove> <package>'."
         result = _c.drift.check_dependency_change(act, package, ecosystem=None)
     elif action_type == "architecture":
         result = _c.drift.check_architecture_change("modification", action_description)
     elif action_type == "file_change":
-        parts = action_description.split(":", maxsplit=1)
-        filepath = parts[0].strip()
-        desc = parts[1].strip() if len(parts) > 1 else ""
+        # Preserve Windows drive-letter colons (e.g. 'D:\\repo\\app.py:refactor')
+        if ":" in action_description and not (
+            len(action_description) > 1
+            and action_description[1] == ":"
+            and ":" not in action_description[2:]
+        ):
+            filepath, desc = action_description.rsplit(":", maxsplit=1) if (len(action_description) > 1 and action_description[1] == ":") else action_description.split(":", maxsplit=1)
+            filepath, desc = filepath.strip(), desc.strip()
+        else:
+            filepath, desc = action_description.strip(), ""
         result = _c.drift.check_file_change(filepath, desc)
     else:
         result = _c.drift.check_file_change("general", action_description)

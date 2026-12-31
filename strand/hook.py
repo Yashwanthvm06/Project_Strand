@@ -1,0 +1,155 @@
+"""
+🧬 Strand DNA — Git Pre-Commit Hook Enforcement
+Turns Strand drift checks from advisory warnings into physical commit gates.
+
+Usage:
+    python -m strand.hook install [--root PATH] [--strict] [--force]
+    python -m strand.hook uninstall [--root PATH]
+    python -m strand.hook run [--root PATH] [--strict]
+    python -m strand.hook status [--root PATH]
+"""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from .drift import DriftDetector
+from .store import StrandStore
+
+
+HOOK_MARKER = "# strand-dna-hook"
+
+
+def _resolve_hooks_dir(project_root: Path) -> Path:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--git-path", "hooks"],
+        cwd=str(project_root),
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Not a Git repository: {project_root}")
+    raw = proc.stdout.strip()
+    p = Path(raw)
+    return p if p.is_absolute() else (project_root / p)
+
+
+def install(
+    project_root: str,
+    strict: bool = False,
+    force: bool = False,
+) -> Path:
+    """Install a Windows/POSIX-safe Git pre-commit hook enforcing Strand DNA."""
+    root = Path(project_root).resolve()
+    hooks_dir = _resolve_hooks_dir(root)
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook_path = hooks_dir / "pre-commit"
+
+    if hook_path.exists() and not force:
+        existing = hook_path.read_text(encoding="utf-8", errors="replace")
+        if HOOK_MARKER not in existing:
+            raise FileExistsError(
+                f"Existing non-Strand hook at {hook_path}. Pass force=True to overwrite."
+            )
+
+    py_exe = Path(sys.executable).resolve().as_posix()
+    pkg_parent = Path(__file__).resolve().parent.parent.as_posix()
+    strict_flag = "True" if strict else "False"
+
+    # Use native Python shebang (avoids MSYS2 sh.exe / env.exe crashes on Windows)
+    script = (
+        f"#!{py_exe}\n"
+        f"{HOOK_MARKER}\n"
+        "import sys\n"
+        f"pkg_parent = {pkg_parent!r}\n"
+        "if pkg_parent not in sys.path:\n"
+        "    sys.path.insert(0, pkg_parent)\n"
+        "from strand.hook import run\n"
+        f"sys.exit(run({root.as_posix()!r}, strict={strict_flag}))\n"
+    )
+    hook_path.write_text(script, encoding="utf-8", newline="\n")
+    if os.name != "nt":
+        os.chmod(hook_path, 0o755)
+    return hook_path
+
+
+def uninstall(project_root: str) -> bool:
+    """Remove the Strand-managed pre-commit hook if present."""
+    root = Path(project_root).resolve()
+    hook_path = _resolve_hooks_dir(root) / "pre-commit"
+    if not hook_path.exists():
+        return False
+    content = hook_path.read_text(encoding="utf-8", errors="replace")
+    if HOOK_MARKER not in content:
+        return False
+    hook_path.unlink()
+    return True
+
+
+def status(project_root: str) -> dict:
+    """Return hook installation status for a project."""
+    root = Path(project_root).resolve()
+    try:
+        hook_path = _resolve_hooks_dir(root) / "pre-commit"
+    except RuntimeError:
+        return {"is_git_repo": False, "installed": False}
+    installed = hook_path.exists() and HOOK_MARKER in hook_path.read_text(
+        encoding="utf-8", errors="replace"
+    )
+    return {"is_git_repo": True, "installed": installed, "hook_path": str(hook_path)}
+
+
+def run(project_root: str, strict: bool = False) -> int:
+    """Execute staged-only drift audit; return 1 to block commit, 0 to allow."""
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    store = StrandStore(project_root)
+    if not store.is_initialized():
+        return 0
+
+    detector = DriftDetector(store)
+    result = detector.audit_git_changes(staged_only=True)
+
+    for warn in result.get("warnings", []):
+        print(f"[strand] WARN: {warn['message']}", file=sys.stderr)
+    for block in result.get("blocks", []):
+        print(f"[strand] BLOCK: {block['message']}", file=sys.stderr)
+
+    if not result.get("allowed", True):
+        print("[strand] Commit blocked by Strand DNA governance.", file=sys.stderr)
+        return 1
+    if strict and result.get("warnings"):
+        print("[strand] Commit blocked by Strand DNA (--strict warnings).", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="strand-hook", description="Strand DNA Git Hook")
+    parser.add_argument("command", choices=["install", "uninstall", "run", "status"])
+    parser.add_argument("--root", default=os.getcwd(), help="Project root path")
+    parser.add_argument("--strict", action="store_true", help="Block on warnings as well")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing hook")
+    args = parser.parse_args()
+
+    if args.command == "install":
+        p = install(args.root, strict=args.strict, force=args.force)
+        print(f"Installed Strand pre-commit hook: {p}")
+    elif args.command == "uninstall":
+        ok = uninstall(args.root)
+        print("Removed Strand pre-commit hook." if ok else "No Strand hook to remove.")
+    elif args.command == "status":
+        print(status(args.root))
+    elif args.command == "run":
+        sys.exit(run(args.root, strict=args.strict))
+
+
+if __name__ == "__main__":
+    main()

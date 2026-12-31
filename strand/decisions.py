@@ -54,7 +54,6 @@ class DecisionLock:
         if category not in self.CATEGORIES:
             category = "other"
 
-        data = self.store.read_decisions()
         decision = {
             "id": f"dec_{uuid.uuid4().hex[:8]}",
             "category": category,
@@ -65,41 +64,47 @@ class DecisionLock:
             "created_at": datetime.now().isoformat(),
             "reason": reason,
         }
-        data["decisions"].append(decision)
-        self.store.write_decisions(data)
-        return decision
+
+        def _mut(data: dict) -> dict:
+            data["decisions"].append(decision)
+            return decision
+
+        return self.store.update_decisions(_mut)
 
     def lock_decision(self, decision_id: str) -> dict:
         """Lock an existing decision by ID."""
-        data = self.store.read_decisions()
-        for dec in data["decisions"]:
-            if dec["id"] == decision_id:
-                dec["locked"] = True
-                dec["locked_at"] = datetime.now().isoformat()
-                self.store.write_decisions(data)
-                return dec
-        raise ValueError(f"Decision not found: {decision_id}")
+        def _mut(data: dict) -> dict:
+            for dec in data["decisions"]:
+                if dec["id"] == decision_id:
+                    dec["locked"] = True
+                    dec["locked_at"] = datetime.now().isoformat()
+                    return dec
+            raise ValueError(f"Decision not found: {decision_id}")
+
+        return self.store.update_decisions(_mut)
 
     def unlock_decision(self, decision_id: str) -> dict:
         """Unlock a decision (requires user approval)."""
-        data = self.store.read_decisions()
-        for dec in data["decisions"]:
-            if dec["id"] == decision_id:
-                dec["locked"] = False
-                dec["locked_at"] = None
-                self.store.write_decisions(data)
-                return dec
-        raise ValueError(f"Decision not found: {decision_id}")
+        def _mut(data: dict) -> dict:
+            for dec in data["decisions"]:
+                if dec["id"] == decision_id:
+                    dec["locked"] = False
+                    dec["locked_at"] = None
+                    return dec
+            raise ValueError(f"Decision not found: {decision_id}")
+
+        return self.store.update_decisions(_mut)
 
     def remove_decision(self, decision_id: str) -> dict:
         """Remove a decision entirely."""
-        data = self.store.read_decisions()
-        original_len = len(data["decisions"])
-        data["decisions"] = [d for d in data["decisions"] if d["id"] != decision_id]
-        if len(data["decisions"]) == original_len:
-            raise ValueError(f"Decision not found: {decision_id}")
-        self.store.write_decisions(data)
-        return {"removed": decision_id}
+        def _mut(data: dict) -> dict:
+            original_len = len(data["decisions"])
+            data["decisions"] = [d for d in data["decisions"] if d["id"] != decision_id]
+            if len(data["decisions"]) == original_len:
+                raise ValueError(f"Decision not found: {decision_id}")
+            return {"removed": decision_id}
+
+        return self.store.update_decisions(_mut)
 
     def list_decisions(
         self,
@@ -196,19 +201,18 @@ class DecisionLock:
                 if len(cleaned) > 3 and cleaned.isalnum() and cleaned not in self._STOPWORDS
             )
 
-            # Check for keyword overlap
+            # Check for word-boundary keyword overlap (avoids substring FPs like 'rest' in 'restore')
+            proposed_words = set(
+                cleaned for raw in proposed_lower.split()
+                for cleaned in (raw.strip(".,:;!?()[]{}\"'`/_-"),)
+                if len(cleaned) > 2
+            )
             matching_keywords = [
                 kw for kw in dec_keywords
-                if kw in proposed_lower
+                if kw in proposed_words
             ]
 
-            # Check category match
-            category_match = (
-                proposed_category
-                and proposed_category == dec["category"]
-            )
-
-            if matching_keywords or category_match:
+            if matching_keywords:
                 violations.append({
                     "decision_id": dec["id"],
                     "decision_title": dec["title"],

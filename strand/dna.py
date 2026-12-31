@@ -14,6 +14,7 @@ from typing import Iterator, Optional, Tuple
 
 from .ports import StrandStorePort
 from .scanner import ProjectScanner
+from .span_extractor import extract_span_text
 
 
 class DNAGenerator:
@@ -295,31 +296,11 @@ class DNAGenerator:
                 json.dump(data, f, separators=(",", ":"), ensure_ascii=False)
         return rules
 
-    def _extract_span_text(self, filepath: Path, symbol: str) -> str:
-        """Extract a Python/JS/TS function or line-range (e.g. '10-30') for SHA-256 locking."""
-        content = filepath.read_text(encoding="utf-8")
-        lines = content.splitlines()
-        if "-" in symbol and all(p.isdigit() for p in symbol.split("-", 1)):
-            start, end = (int(p) for p in symbol.split("-", 1))
-            return "\n".join(lines[max(0, start - 1):min(len(lines), end)])
-
-        # Symbol match (Python def/class, JS/TS export async function / const arrow)
-        pattern = re.compile(
-            rf"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:(?:def|class|function)\s+{re.escape(symbol)}\b|(?:const|let)\s+{re.escape(symbol)}\s*=)"
-        )
-        for idx, line in enumerate(lines):
-            if pattern.match(line):
-                base_indent = len(line) - len(line.lstrip())
-                block = [line]
-                for nxt in lines[idx + 1:]:
-                    if nxt.strip() == "":
-                        block.append(nxt)
-                        continue
-                    if (len(nxt) - len(nxt.lstrip())) <= base_indent and not nxt.lstrip().startswith(("}", ")")):
-                        break
-                    block.append(nxt)
-                return "\n".join(block).rstrip()
-        raise ValueError(f"Symbol or range '{symbol}' not found in {filepath.name}")
+    def _extract_span_text(
+        self, filepath: Path, symbol: str, content_override: Optional[str] = None
+    ) -> str:
+        """Extract a function, class, method, or line range via AST/lexer."""
+        return extract_span_text(filepath, symbol, content_override=content_override)
 
     def lock_span(self, spec: str) -> dict:
         """Lock a specific function or line range ('path/file.py:func_name') via SHA-256."""
