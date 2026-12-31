@@ -173,6 +173,7 @@ your-project/.strand/          strand/
 
 ```bash
 python test_strand.py
+python examples/cross_model_demo.py
 npx @modelcontextprotocol/inspector python -m strand --project-root /path/to/your/project
 ```
 

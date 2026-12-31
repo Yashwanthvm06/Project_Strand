@@ -245,6 +245,10 @@ def strand_session(
             parts.append(f"LAST:[{last.get('model','?')}] {last.get('summary','')}")
             if last.get("files_modified"):
                 parts.append(f"FILES:{','.join(last['files_modified'][:8])}")
+            if last.get("unverified_claimed_files"):
+                parts.append(f"CLAIM_MISMATCH:{','.join(last['unverified_claimed_files'][:4])}")
+            if last.get("deleted_files"):
+                parts.append(f"DELETED:{','.join(last['deleted_files'][:4])}")
             if last.get("failed_attempts"):
                 parts.append(f"FAILED:{'; '.join(last['failed_attempts'][:4])}")
             if last.get("unresolved"):
@@ -558,7 +562,9 @@ def strand_check_drift(
     for rel in result.get("related_decisions", []):
         lines.append(f"INFO: Related locked decision [{rel['decision_id']}] {rel['decision_title']} ({rel.get('reason', '')})")
     if result.get("callers"):
-        lines.append(f"CALLERS({result.get('caller_source', 'local_scan')}): {', '.join(result['callers'][:8])}")
+        scan_meta = result.get("caller_scan", {})
+        tag = f"{result.get('caller_source', 'local_scan')}/{scan_meta.get('confidence', 'heuristic')}"
+        lines.append(f"CALLERS({tag}): {', '.join(result['callers'][:8])}")
     for rt in result.get("related_tasks", []):
         lines.append(f"TASK: [{rt['id']}] {rt['title']} ({rt['status']})")
     return "\n".join(lines)

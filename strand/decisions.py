@@ -205,6 +205,22 @@ class DecisionLock:
         "seeding", "pool", "pooling",
     })
 
+    # Nouns indicating the action operates ON a subcomponent rather than replacing the locked tech
+    _OPERATIONAL_SUBCOMPONENTS = frozenset({
+        "dashboard", "dashboards", "analytics", "backup", "backups",
+        "strategy", "strategies", "monitor", "monitoring", "alert",
+        "alerts", "metrics", "log", "logs", "logging", "report",
+        "reports", "widget", "chart", "charts", "view", "views", "ui",
+        "doc", "docs", "documentation", "test", "tests", "fixture",
+        "fixtures", "query", "queries", "index", "indexes", "indices",
+        "seed", "seeding", "healthcheck", "script", "scripts",
+    })
+    _STRUCTURAL_SUBCOMPONENTS = frozenset({
+        "schema", "schemas", "config", "configs", "configuration",
+        "pool", "pooling", "connection", "connections", "migration",
+        "migrations", "client", "clients", "driver", "adapter",
+    })
+
     _CLAUSE_CONT_WORDS = frozenset({"or", "and"})
 
     # Bidirectional concept aliases + competing clusters (pure stdlib, zero external APIs)
@@ -338,6 +354,39 @@ class DecisionLock:
             prohibited_tokens,
         )
 
+    @classmethod
+    def _classify_target_role(cls, proposed_action: str, matched_terms: list) -> str:
+        """
+        Inspect word order to distinguish replacing a locked tech vs modifying a
+        subcomponent of it (e.g. 'Change PostgreSQL backup strategy' -> operational;
+        'Replace PostgreSQL dashboard' -> operational; 'Replace PostgreSQL' -> direct).
+        Returns: 'operational_subcomponent' | 'structural_subcomponent' | 'direct_target'
+        """
+        words = [
+            w.strip(".,:;!?()[]{}\"'`/_—-")
+            for w in proposed_action.lower().split()
+        ]
+        matched_set = set(matched_terms)
+        saw_operational = False
+        saw_structural = False
+
+        for idx, tok in enumerate(words):
+            if tok not in matched_set:
+                continue
+            lookahead = words[idx + 1 : idx + 3]
+            if any(nxt in cls._OPERATIONAL_SUBCOMPONENTS for nxt in lookahead):
+                saw_operational = True
+            elif any(nxt in cls._STRUCTURAL_SUBCOMPONENTS for nxt in lookahead):
+                saw_structural = True
+            else:
+                return "direct_target"
+
+        if saw_structural:
+            return "structural_subcomponent"
+        if saw_operational:
+            return "operational_subcomponent"
+        return "direct_target"
+
     def check_violation(
         self,
         proposed_action: str,
@@ -345,13 +394,17 @@ class DecisionLock:
     ) -> dict:
         """
         Classify how a proposed action interacts with locked decisions:
-          1. Conflicts (high confidence): prohibited hits, competing-cluster swaps,
-             or direct mutation/removal verbs against a locked choice.
-          2. Related harmless mentions (low confidence, allowed): compatible
-             read/analytics/monitoring uses without competing or replacement cues.
+          - conflict (severity=high, confidence=high|medium): prohibited hits,
+            competing-cluster swaps, or direct mutation of the locked choice.
+          - uncertain (severity=medium, confidence=medium): mutation verb targeting
+            a structural subcomponent (e.g. 'change PostgreSQL config/pool').
+          - related (severity=low, confidence=low): harmless read/analytics or
+            operational subcomponents (e.g. 'Replace PostgreSQL dashboard',
+            'Change PostgreSQL backup strategy').
         """
         locked = self.list_decisions(locked_only=True)
         violations = []
+        uncertain_decisions = []
         related_decisions = []
         proposed_words = self._extract_tokens(proposed_action, min_len=2)
         proposed_concepts = self._extract_concepts(proposed_words)
@@ -385,14 +438,13 @@ class DecisionLock:
             semantic_reasons = prohibited_hits + sorted(set(competing_hits))
 
             if semantic_reasons:
-                confidence = 0.95 if prohibited_hits else 0.90
                 reason = "; ".join(semantic_reasons[:4])
                 violations.append({
                     "decision_id": dec["id"],
                     "decision_title": dec["title"],
                     "decision_category": dec["category"],
                     "classification": "conflict",
-                    "confidence": confidence,
+                    "confidence": "high",
                     "reason": reason,
                     "needs_approval": True,
                     "matching_keywords": (matching_keywords or semantic_reasons)[:10],
@@ -400,19 +452,39 @@ class DecisionLock:
                     "severity": "high",
                 })
             elif matching_keywords:
-                # Distinguish direct replacement/mutation vs compatible/harmless mention
-                is_direct_conflict = has_conflict_verb or (
-                    not has_compatible_verb and not is_file_edit_context
-                )
-                if is_direct_conflict:
-                    confidence = 0.80 if has_conflict_verb else 0.60
+                target_role = self._classify_target_role(proposed_action, matching_keywords)
+                if target_role == "operational_subcomponent":
+                    related_decisions.append({
+                        "decision_id": dec["id"],
+                        "decision_title": dec["title"],
+                        "decision_category": dec["category"],
+                        "classification": "related",
+                        "confidence": "low",
+                        "reason": f"Operational subcomponent mention ({', '.join(matching_keywords[:5])})",
+                        "needs_approval": False,
+                        "matching_keywords": matching_keywords[:10],
+                        "severity": "low",
+                    })
+                elif target_role == "structural_subcomponent" and has_conflict_verb:
+                    uncertain_decisions.append({
+                        "decision_id": dec["id"],
+                        "decision_title": dec["title"],
+                        "decision_category": dec["category"],
+                        "classification": "uncertain",
+                        "confidence": "medium",
+                        "reason": f"Structural subcomponent change referencing {', '.join(matching_keywords[:5])}",
+                        "needs_approval": True,
+                        "matching_keywords": matching_keywords[:10],
+                        "severity": "medium",
+                    })
+                elif has_conflict_verb or (not has_compatible_verb and not is_file_edit_context):
                     violations.append({
                         "decision_id": dec["id"],
                         "decision_title": dec["title"],
                         "decision_category": dec["category"],
                         "classification": "conflict",
-                        "confidence": confidence,
-                        "reason": f"Touches locked terms ({', '.join(matching_keywords[:5])}) with change intent",
+                        "confidence": "medium" if not has_conflict_verb else "high",
+                        "reason": f"Direct change referencing locked terms ({', '.join(matching_keywords[:5])})",
                         "needs_approval": True,
                         "matching_keywords": matching_keywords[:10],
                         "semantic_conflicts": [],
@@ -424,8 +496,8 @@ class DecisionLock:
                         "decision_title": dec["title"],
                         "decision_category": dec["category"],
                         "classification": "related",
-                        "confidence": 0.30,
-                        "reason": f"Compatible/related mention ({', '.join(matching_keywords[:5])})",
+                        "confidence": "low",
+                        "reason": f"Compatible mention ({', '.join(matching_keywords[:5])})",
                         "needs_approval": False,
                         "matching_keywords": matching_keywords[:10],
                         "severity": "low",
@@ -435,6 +507,7 @@ class DecisionLock:
             "has_violations": len(violations) > 0,
             "violation_count": len(violations),
             "violations": violations,
+            "uncertain_decisions": uncertain_decisions,
             "related_decisions": related_decisions,
             "message": (
                 f"⚠️ DRIFT ALERT: {len(violations)} locked decision(s) conflict with this action."

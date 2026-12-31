@@ -33,18 +33,74 @@ def _run_git(root: Path, args: List[str]) -> Optional[str]:
         return None
 
 
-def get_working_tree_files(store: StrandStorePort) -> List[str]:
-    """Return up to 20 modified/untracked file paths (excluding .strand/) from Git."""
-    status_raw = _run_git(store.project_root, ["status", "--porcelain", "-uall"]) or ""
+def get_git_changes_summary(store: StrandStorePort, since_commit: str = "") -> Dict[str, object]:
+    """
+    Inspect Git working tree + commits since since_commit without truncating file lists.
+    Returns explicit deleted/renamed/modified file lists and whether Git verification ran.
+    """
+    rev = _run_git(store.project_root, ["rev-parse", "--is-inside-work-tree"])
+    if not rev or rev.strip() != "true":
+        return {
+            "is_git_repo": False,
+            "files": [],
+            "deleted": [],
+            "renamed": [],
+        }
+
     files: List[str] = []
+    seen = set()
+    deleted: List[str] = []
+    renamed: List[dict] = []
+
+    def _record_file(path: str) -> None:
+        if path and not path.lower().startswith(".strand") and path not in seen:
+            seen.add(path)
+            files.append(path)
+
+    status_raw = _run_git(store.project_root, ["status", "--porcelain", "-uall"]) or ""
     for line in status_raw.splitlines():
-        if len(line) > 3:
-            path = line[3:].strip().strip('"')
-            if " -> " in path:
-                path = path.split(" -> ")[-1]
-            if path and not path.lower().startswith(".strand"):
-                files.append(path)
-    return files[:20]
+        if len(line) <= 3:
+            continue
+        code = line[:2]
+        raw_path = line[3:].strip().strip('"')
+        if " -> " in raw_path:
+            old_p, new_p = (p.strip().strip('"') for p in raw_path.split(" -> ", 1))
+            if not old_p.lower().startswith(".strand") or not new_p.lower().startswith(".strand"):
+                renamed.append({"from": old_p, "to": new_p})
+            _record_file(new_p)
+        else:
+            if "D" in code and raw_path and not raw_path.lower().startswith(".strand") and raw_path not in deleted:
+                deleted.append(raw_path)
+            _record_file(raw_path)
+
+    if since_commit:
+        diff_raw = _run_git(store.project_root, ["diff", "--name-status", f"{since_commit}..HEAD"]) or ""
+        for line in diff_raw.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            st_code = parts[0].strip()
+            if st_code.startswith(("R", "C")) and len(parts) >= 3:
+                old_p, new_p = parts[1].strip('"'), parts[2].strip('"')
+                renamed.append({"from": old_p, "to": new_p})
+                _record_file(new_p)
+            else:
+                p = parts[-1].strip('"')
+                if st_code.startswith("D") and not p.lower().startswith(".strand") and p not in deleted:
+                    deleted.append(p)
+                _record_file(p)
+
+    return {
+        "is_git_repo": True,
+        "files": files,
+        "deleted": deleted,
+        "renamed": renamed,
+    }
+
+
+def get_working_tree_files(store: StrandStorePort) -> List[str]:
+    """Return all modified/untracked file paths (excluding .strand/) from Git."""
+    return list(get_git_changes_summary(store).get("files", []))
 
 
 def capture_baseline(store: StrandStorePort) -> Dict[str, object]:

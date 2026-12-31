@@ -22,10 +22,14 @@ from .progress import ProgressTracker
 
 
 SCHEMA_VERSION = "strand.a2a.handoff/v1"
+TRUST_POLICIES = ("permissive", "warn_unsigned", "require_hmac")
 
 
 def _canonical_json_bytes(data: dict) -> bytes:
-    payload = {k: v for k, v in data.items() if k not in ("handoff_digest", "handoff_hmac")}
+    payload = {
+        k: v for k, v in data.items()
+        if k not in ("handoff_digest", "handoff_hmac", "handoff_key_id")
+    }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return raw.encode("utf-8")
 
@@ -36,6 +40,34 @@ def _canonical_digest(data: dict) -> str:
 
 def _canonical_hmac(data: dict, secret: str) -> str:
     return hmac.new(secret.encode("utf-8"), _canonical_json_bytes(data), hashlib.sha256).hexdigest()
+
+
+def _resolve_trust_policy(trust_policy: Optional[str]) -> str:
+    pol = (trust_policy or os.environ.get("STRAND_HANDOFF_POLICY", "permissive")).strip().lower()
+    if pol not in TRUST_POLICIES:
+        raise ValueError(f"Invalid trust_policy '{pol}'. Use: {TRUST_POLICIES}")
+    return pol
+
+
+def _load_keyring(
+    signing_key: Optional[str],
+    keyring: Optional[Dict[str, str]],
+) -> Dict[str, str]:
+    keys: Dict[str, str] = {}
+    env_json = os.environ.get("STRAND_HANDOFF_KEYS", "").strip()
+    if env_json:
+        try:
+            loaded = json.loads(env_json)
+            if isinstance(loaded, dict):
+                keys.update({str(k): str(v) for k, v in loaded.items() if isinstance(v, str) and v})
+        except json.JSONDecodeError:
+            pass
+    if keyring:
+        keys.update({str(k): str(v) for k, v in keyring.items() if isinstance(v, str) and v})
+    single = signing_key if signing_key is not None else os.environ.get("STRAND_HANDOFF_SECRET", "")
+    if single:
+        keys.setdefault("__default__", single)
+    return keys
 
 
 def build_agent_card(project_name: str = "") -> Dict[str, Any]:
@@ -74,6 +106,7 @@ def export_handoff_artifact(
     target_model: str = "",
     task_id: str = "",
     signing_key: Optional[str] = None,
+    key_id: str = "",
 ) -> Dict[str, Any]:
     """Export an A2A Task+Artifact bundle (TextPart AI-Zip + DataPart structured JSON)."""
     dna_gen = DNAGenerator(store)
@@ -137,6 +170,8 @@ def export_handoff_artifact(
     data_part["handoff_digest"] = _canonical_digest(data_part)
     secret = signing_key if signing_key is not None else os.environ.get("STRAND_HANDOFF_SECRET", "")
     if secret:
+        if key_id:
+            data_part["handoff_key_id"] = key_id
         data_part["handoff_hmac"] = _canonical_hmac(data_part, secret)
 
     return {
@@ -161,11 +196,19 @@ def export_handoff_artifact(
 def validate_handoff_artifact(
     artifact: Dict[str, Any],
     signing_key: Optional[str] = None,
+    keyring: Optional[Dict[str, str]] = None,
+    trust_policy: Optional[str] = None,
 ) -> Tuple[bool, List[str]]:
-    """Validate A2A handoff structure, SHA-256 digest, and optional HMAC-SHA256 signature."""
+    """
+    Validate A2A handoff structure, SHA-256 digest, and HMAC trust policy
+    ('permissive' | 'warn_unsigned' | 'require_hmac', supporting key_id rotation).
+    """
     errors: List[str] = []
     if not isinstance(artifact, dict):
         return False, ["Artifact must be a JSON object."]
+
+    policy = _resolve_trust_policy(trust_policy)
+    keys = _load_keyring(signing_key, keyring)
 
     artifacts = artifact.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
@@ -186,13 +229,25 @@ def validate_handoff_artifact(
     if not expected or expected != _canonical_digest(data_part):
         errors.append("SHA-256 handoff_digest mismatch (artifact tampered or corrupted).")
 
-    secret = signing_key if signing_key is not None else os.environ.get("STRAND_HANDOFF_SECRET", "")
-    if secret:
-        provided_hmac = data_part.get("handoff_hmac", "")
-        if not isinstance(provided_hmac, str) or not hmac.compare_digest(
-            provided_hmac, _canonical_hmac(data_part, secret)
-        ):
-            errors.append("HMAC-SHA256 handoff_hmac verification failed.")
+    provided_hmac = data_part.get("handoff_hmac")
+    provided_kid = data_part.get("handoff_key_id", "")
+
+    if policy == "require_hmac":
+        if not keys:
+            errors.append("Trust policy 'require_hmac' requires a configured signing key or keyring.")
+        elif not isinstance(provided_hmac, str) or not provided_hmac:
+            errors.append("Trust policy 'require_hmac' rejected unsigned handoff artifact.")
+
+    if isinstance(provided_hmac, str) and provided_hmac and keys:
+        secret = keys.get(provided_kid) if provided_kid else keys.get("__default__")
+        if not secret and not provided_kid and len(keys) == 1:
+            secret = next(iter(keys.values()))
+        if not secret or not hmac.compare_digest(provided_hmac, _canonical_hmac(data_part, secret)):
+            errors.append("HMAC-SHA256 handoff_hmac verification failed (unknown key_id or invalid signature).")
+    elif keys and policy != "require_hmac" and "__default__" in keys:
+        # Backward-compat: when caller explicitly passed signing_key, enforce HMAC even in permissive mode
+        if signing_key:
+            errors.append("HMAC-SHA256 handoff_hmac missing for caller-supplied signing_key.")
 
     for req in ("session", "dna_compact", "locked_decisions", "progress"):
         if req not in data_part:
@@ -230,11 +285,19 @@ def ingest_handoff_artifact(
     incoming_model: str = "incoming-agent",
     force: bool = False,
     signing_key: Optional[str] = None,
+    keyring: Optional[Dict[str, str]] = None,
+    trust_policy: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Validate an A2A handoff artifact, reject conflicts unless force=True, and record arrival."""
-    ok, errors = validate_handoff_artifact(artifact, signing_key=signing_key)
+    """Validate an A2A handoff artifact under trust_policy, reject conflicts unless force=True, and record arrival."""
+    policy = _resolve_trust_policy(trust_policy)
+    ok, errors = validate_handoff_artifact(
+        artifact,
+        signing_key=signing_key,
+        keyring=keyring,
+        trust_policy=policy,
+    )
     if not ok:
-        return {"accepted": False, "errors": errors, "conflicts": []}
+        return {"accepted": False, "errors": errors, "conflicts": [], "warnings": [], "trust_policy": policy}
 
     parts = artifact["artifacts"][0]["parts"]
     data_part = next(p["data"] for p in parts if isinstance(p, dict) and p.get("kind") == "data")
@@ -287,6 +350,10 @@ def ingest_handoff_artifact(
             "conflicts": conflicts,
         }
 
+    warnings: List[str] = []
+    if policy == "warn_unsigned" and not data_part.get("handoff_hmac"):
+        warnings.append("Unsigned A2A artifact accepted under 'warn_unsigned' policy (digest-only; not cryptographically authenticated).")
+
     gate = OnboardingGate(store)
     sess = gate.start_session(incoming_model)
     return {
@@ -295,4 +362,7 @@ def ingest_handoff_artifact(
         "source_model": source_model,
         "progress": progress_val,
         "conflicts": conflicts,
+        "warnings": warnings,
+        "authenticated": bool(data_part.get("handoff_hmac")),
+        "trust_policy": policy,
     }

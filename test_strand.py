@@ -496,24 +496,38 @@ def test_review_regressions():
         assert dec.check_violation("Add a Flask blueprint for admin")["has_violations"] is True
         assert dec.check_violation("Schedule background jobs with Celery")["has_violations"] is True
         assert "(why: Stateless edge verify)" in dec.get_locked_constraints(compact=True)
-        # Compatible harmless mention must NOT cause a false-positive violation/block
-        harmless = dec.check_violation("Add a dashboard to display PostgreSQL analytics")
-        assert harmless["has_violations"] is False and len(harmless["related_decisions"]) >= 1
-        assert DriftDetector(store).check_architecture_change("feature", "Add a dashboard to display PostgreSQL analytics")["allowed"] is True
+        # Compatible harmless mentions & operational subcomponents must NOT false-positive block
+        for ok_action in (
+            "Add a dashboard to display PostgreSQL analytics",
+            "Change the PostgreSQL backup strategy",
+            "Replace the PostgreSQL dashboard with a new dashboard",
+        ):
+            chk = dec.check_violation(ok_action)
+            assert chk["has_violations"] is False, f"False positive on {ok_action!r}: {chk}"
+            assert DriftDetector(store).check_architecture_change("feature", ok_action)["allowed"] is True
+        # Structural subcomponent change emits 'uncertain' rather than hard conflict block
+        unc = dec.check_violation("Change PostgreSQL pool config")
+        assert unc["has_violations"] is False and len(unc["uncertain_decisions"]) == 1
 
-        # 5a. Pure-stdlib local caller scan + related task surfacing (without Serena)
+        # 5a. Pure-stdlib local caller scan reports approximate confidence & completeness
         (root / "utils.py").write_text("def helper_fn():\n    return 42\n", encoding="utf-8")
         (root / "src" / "auth").mkdir(parents=True, exist_ok=True)
         (root / "src" / "auth" / "gate.py").write_text("from utils import helper_fn\nx = helper_fn()\n", encoding="utf-8")
         gen.freeze_path("src/auth")
         local_blast = DriftDetector(store).check_symbol_change("utils.py", "helper_fn", operation="rename")
-        assert local_blast["allowed"] is False and local_blast["caller_source"] == "local_scan"
+        assert local_blast["allowed"] is False and local_blast["caller_source"] == "local_regex_heuristic"
+        assert local_blast["caller_scan"]["confidence"] == "approximate"
+        assert local_blast["caller_scan"]["complete"] is True
         assert "src/auth/gate.py" in local_blast.get("callers", [])
 
-        # 5aa. Storage .json.bak corruption self-healing
+        # 5aa. Storage rotating backup (.bak -> .bak2) + schema validation recovery
+        # Ensure bak2 exists by doing a second decision write cleanly
+        dec.add_decision("Backup check", "Second decision to populate bak2", "other", locked=False)
         (root / ".strand" / "decisions.json").write_text("{corrupt_json", encoding="utf-8")
+        (root / ".strand" / "decisions.json.bak").write_text('{"bad_schema": true}', encoding="utf-8")
         healed_decs = store.read_decisions()
-        assert len(healed_decs.get("decisions", [])) >= 3, "Corrupted JSON must auto-heal from .json.bak"
+        assert len(healed_decs.get("decisions", [])) >= 3, "Must recover from .json.bak2 when primary and .bak fail"
+        assert len(store.get_recovery_events()) >= 1 and store.get_recovery_events()[-1]["recovered_from"] == "decisions.json.bak2"
 
         # 5b. Requirements consistency check
         proj_root_repo = Path(__file__).resolve().parent
@@ -630,12 +644,42 @@ def test_review_regressions():
         assert validate_handoff_artifact(signed_art, signing_key="wrong-k")[0] is False
         assert ingest_handoff_artifact(store, signed_art, incoming_model="gpt", signing_key="secret-k")["accepted"] is True
 
-        # 10. Claim-vs-Git truth verification in end_session + 4-model handoff chain
+        # 9b. Trust policy enforcement ('require_hmac', 'warn_unsigned') & key_id rotation
+        unsigned_art = export_handoff_artifact(store, target_model="gpt")
+        assert validate_handoff_artifact(unsigned_art, trust_policy="require_hmac", signing_key="secret-k")[0] is False
+        warn_res = ingest_handoff_artifact(store, unsigned_art, incoming_model="gpt", trust_policy="warn_unsigned")
+        assert warn_res["accepted"] is True and warn_res["warnings"]
+
+        rotated_art = export_handoff_artifact(store, target_model="gpt", signing_key="k2-secret", key_id="k2")
+        keyring = {"k1": "k1-secret", "k2": "k2-secret"}
+        assert validate_handoff_artifact(rotated_art, keyring=keyring, trust_policy="require_hmac")[0] is True
+        assert validate_handoff_artifact(rotated_art, keyring={"k1": "k1-secret"}, trust_policy="require_hmac")[0] is False
+
+        # 10. Claim-vs-Git truth: fabricated claims flagged, deletions tracked, >20 untruncated
         (root / "silent_edit.py").write_text("x = 1\n", encoding="utf-8")
+        for idx in range(24):
+            (root / f"bulk_{idx:02d}.py").write_text(f"v = {idx}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "utils.py"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "track utils"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "rm", "utils.py"], cwd=tmp, check=True, capture_output=True)
         s_truth = gate.start_session("cursor")
-        ended_truth = gate.end_session(s_truth["id"], summary="Touched utils", files_modified=["utils.py"])
-        assert "silent_edit.py" in ended_truth["files_modified"], "Silent uncommitted edits must be merged"
-        assert "silent_edit.py" in ended_truth.get("unreported_files", []), "Omitted edits must be flagged"
+        ended_truth = gate.end_session(
+            s_truth["id"],
+            summary="Claimed edit",
+            files_modified=["fabricated_file.py"],
+        )
+        assert "fabricated_file.py" in ended_truth.get("unverified_claimed_files", []), "Fabricated claim must be flagged"
+        assert "silent_edit.py" in ended_truth["unreported_files"]
+        assert "utils.py" in ended_truth.get("deleted_files", [])
+        assert len(ended_truth["git_verified_files"]) >= 25, "Must NOT silently truncate >20 changed files"
+
+        # 11. Run repeatable cross-model benchmark demo
+        from examples.cross_model_demo import run_demo
+        demo_metrics = run_demo(verbose=False)
+        assert demo_metrics["final_progress"] == 100.0
+        assert demo_metrics["conflicting_swap_blocked"] is True
+        assert demo_metrics["tampered_commit_blocked"] is True
+        assert demo_metrics["false_positive_allowed"] is True
 
         print("✅ All brutal-review regression tests passed!")
     finally:

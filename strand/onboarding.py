@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from .capture import capture_baseline, capture_session_delta, get_working_tree_files
+from .capture import capture_baseline, capture_session_delta, get_git_changes_summary
 from .ports import StrandStorePort
 from .decisions import DecisionLock
 from .progress import ProgressTracker
@@ -137,7 +137,13 @@ class OnboardingGate:
             started = last.get("started_at", "")[:16]
             summary = last.get("summary") or "In progress"
             files = f" [files: {', '.join(last['files_modified'][:6])}]" if last.get("files_modified") else ""
+            if len(last.get("files_modified", [])) > 6:
+                files = f" [files: {', '.join(last['files_modified'][:6])} +{len(last['files_modified']) - 6} more]"
             briefing.append(f"LAST: [{model} {started}] {summary}{files}")
+            if last.get("unverified_claimed_files"):
+                briefing.append(f"CLAIM_MISMATCH: {', '.join(last['unverified_claimed_files'][:4])}")
+            if last.get("deleted_files"):
+                briefing.append(f"DELETED: {', '.join(last['deleted_files'][:4])}")
             # Surface failed attempts & unresolved work concisely (0 bytes when empty)
             recent_failed = []
             for s in reversed(completed_sessions):
@@ -225,13 +231,16 @@ class OnboardingGate:
             and not already_ended
             and (not summary or not files_modified or not work_done or not unresolved)
         )
+        baseline = target.get("baseline") or {}
         delta = (
-            capture_session_delta(self.store, baseline=target.get("baseline"))
+            capture_session_delta(self.store, baseline=baseline)
             if need_capture
             else {}
         )
-        # Always verify AI-claimed modified files against actual Git working tree changes
-        actual_git_files = get_working_tree_files(self.store)
+        # Verify agent-claimed files against untruncated Git working tree + commits since baseline
+        git_info = get_git_changes_summary(self.store, since_commit=str(baseline.get("head", "")))
+        git_verified = list(git_info.get("files", []))
+        is_git = bool(git_info.get("is_git_repo", False))
 
         def _mut(data: dict) -> dict:
             for s in data["sessions"]:
@@ -250,16 +259,33 @@ class OnboardingGate:
 
                     if files_modified:
                         claimed = list(files_modified)
-                        claimed_set = {f.lower() if os.name == "nt" else f for f in claimed}
-                        unreported = [
-                            gf for gf in actual_git_files
-                            if (gf.lower() if os.name == "nt" else gf) not in claimed_set
-                        ]
-                        s["files_modified"] = (claimed + unreported)[:15]
-                        if unreported:
-                            s["unreported_files"] = unreported[:10]
+                        s["agent_claimed_files"] = claimed
+                        if is_git:
+                            norm = lambda p: p.replace("\\", "/").lower() if os.name == "nt" else p.replace("\\", "/")
+                            claimed_set = {norm(f) for f in claimed}
+                            verified_set = {norm(f) for f in git_verified}
+                            unreported = [gf for gf in git_verified if norm(gf) not in claimed_set]
+                            unverified = [cf for cf in claimed if norm(cf) not in verified_set]
+                            s["git_verified_files"] = git_verified
+                            s["files_modified"] = git_verified if git_verified else []
+                            if unreported:
+                                s["unreported_files"] = unreported
+                            if unverified:
+                                s["unverified_claimed_files"] = unverified
+                        else:
+                            s["git_verified"] = False
+                            s["files_modified"] = claimed
                     elif not was_ended or not s.get("files_modified"):
-                        s["files_modified"] = list(delta.get("files_modified", s.get("files_modified", [])))
+                        if is_git and git_verified:
+                            s["git_verified_files"] = git_verified
+                            s["files_modified"] = git_verified
+                        else:
+                            s["files_modified"] = list(delta.get("files_modified", s.get("files_modified", [])))
+
+                    if git_info.get("deleted"):
+                        s["deleted_files"] = list(git_info["deleted"])
+                    if git_info.get("renamed"):
+                        s["renamed_files"] = list(git_info["renamed"])
 
                     if failed_attempts:
                         s["failed_attempts"] = list(failed_attempts)

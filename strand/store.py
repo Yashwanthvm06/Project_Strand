@@ -52,7 +52,7 @@ class StrandStore:
     Uses __slots__, atomic os.replace() writes, and OS file locking.
     """
 
-    __slots__ = ("project_root", "strand_dir", "_cache")
+    __slots__ = ("project_root", "strand_dir", "_cache", "_recovery_events")
 
     STRAND_DIR = ".strand"
     LOCK_FILE = ".strand.lock"
@@ -66,6 +66,11 @@ class StrandStore:
         self.project_root = Path(project_root) if project_root else Path.cwd()
         self.strand_dir = self.project_root / self.STRAND_DIR
         self._cache: Dict[str, Tuple[int, int, dict]] = {}
+        self._recovery_events: list = []
+
+    def get_recovery_events(self) -> list:
+        """Return backup-recovery events observed by this store instance."""
+        return list(self._recovery_events)
 
     @contextmanager
     def locked(self, timeout: float = 15.0) -> Iterator[None]:
@@ -318,18 +323,49 @@ class StrandStore:
         if cached is not None and (cached[0], cached[1]) == sig:
             return cached[2]
 
-        bak_path = filepath.with_suffix(filepath.suffix + ".bak")
+        data = None
+        primary_err: Optional[Exception] = None
         try:
             with open(filepath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except json.JSONDecodeError:
-            if bak_path.exists():
-                with open(bak_path, "r", encoding="utf-8") as bf:
-                    data = json.load(bf)
-                # Self-heal the corrupted primary JSON from its validated backup
-                self._atomic_write_text(filepath, json.dumps(data, separators=(",", ":"), ensure_ascii=False))
-            else:
-                raise
+                candidate = json.load(f)
+            if not self._validate_store_schema(filepath.name, candidate):
+                raise ValueError(f"Schema validation failed for '{filepath.name}'")
+            data = candidate
+        except (json.JSONDecodeError, ValueError) as exc:
+            primary_err = exc
+
+        if data is None:
+            bak1 = filepath.with_suffix(".json.bak")
+            bak2 = filepath.with_suffix(".json.bak2")
+            for bak in (bak1, bak2):
+                if not bak.exists():
+                    continue
+                try:
+                    with open(bak, "r", encoding="utf-8") as bf:
+                        candidate = json.load(bf)
+                    if not self._validate_store_schema(filepath.name, candidate):
+                        continue
+                    data = candidate
+                    # Atomically restore primary from validated backup and record event
+                    self._atomic_write_text(
+                        filepath,
+                        json.dumps(data, separators=(",", ":"), ensure_ascii=False),
+                    )
+                    self._recovery_events.append({
+                        "file": filepath.name,
+                        "recovered_from": bak.name,
+                        "reason": str(primary_err),
+                        "timestamp": datetime.now().isoformat(),
+                    })
+                    if len(self._recovery_events) > 20:
+                        self._recovery_events = self._recovery_events[-20:]
+                    break
+                except (IOError, json.JSONDecodeError, ValueError):
+                    continue
+            if data is None:
+                raise ValueError(
+                    f"Corrupted Strand store '{filepath.name}' and no schema-valid backup available."
+                ) from primary_err
 
         if filepath.name == self.DNA_FILE and isinstance(data, dict):
             self._normalize_dna_schema(data)
@@ -342,13 +378,23 @@ class StrandStore:
         return data
 
     def _write_unlocked(self, filepath: Path, data: dict) -> None:
+        if not self._validate_store_schema(filepath.name, data):
+            raise ValueError(f"Refusing to write invalid schema to '{filepath.name}'")
         payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
         self._atomic_write_text(filepath, payload)
-        # Keep a validated .bak snapshot for JSON corruption recovery
+        # Maintain 2-generation atomic rotating backups (.json.bak -> .json.bak2)
         if filepath.suffix == ".json":
-            bak_path = filepath.with_suffix(".json.bak")
+            bak1 = filepath.with_suffix(".json.bak")
+            bak2 = filepath.with_suffix(".json.bak2")
             try:
-                bak_path.write_text(payload, encoding="utf-8")
+                if bak1.exists():
+                    try:
+                        prev_raw = bak1.read_text(encoding="utf-8")
+                        if self._validate_store_schema(filepath.name, json.loads(prev_raw)):
+                            os.replace(bak1, bak2)
+                    except (IOError, json.JSONDecodeError):
+                        pass
+                self._atomic_write_text(bak1, payload)
             except OSError:
                 pass
         try:
@@ -356,6 +402,32 @@ class StrandStore:
             self._cache[filepath.name] = (st.st_mtime_ns, st.st_size, copy.deepcopy(data))
         except OSError:
             self._cache.pop(filepath.name, None)
+
+    def _validate_store_schema(self, filename: str, data: Any) -> bool:
+        """Verify structural invariants of a Strand store JSON payload before trusting it."""
+        if not isinstance(data, dict):
+            return False
+        if filename == self.DNA_FILE:
+            return (
+                "project_name" in data
+                and isinstance(data.get("tech_stack"), dict)
+                and isinstance(data.get("frozen_paths", []), list)
+                and isinstance(data.get("locked_spans", []), list)
+            )
+        if filename == self.DECISIONS_FILE:
+            decs = data.get("decisions")
+            return isinstance(decs, list) and all(isinstance(d, dict) and "id" in d for d in decs)
+        if filename == self.PROGRESS_FILE:
+            return (
+                isinstance(data.get("milestones"), list)
+                and isinstance(data.get("overall_progress", 0.0), (int, float))
+                and not isinstance(data.get("overall_progress", 0.0), bool)
+            )
+        if filename == self.SESSIONS_FILE:
+            return isinstance(data.get("sessions"), list)
+        if filename == self.DRIFT_LOG_FILE:
+            return isinstance(data.get("drift_events"), list)
+        return True
 
     def _normalize_dna_schema(self, data: dict) -> None:
         """Migrate/backfill missing keys on older .strand/project_dna.json schemas."""

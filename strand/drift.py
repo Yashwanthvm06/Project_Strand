@@ -91,24 +91,35 @@ class DriftDetector:
                 result["allowed"] = False
                 break
 
-        # Check against locked decisions (distinguishing real conflicts vs compatible mentions)
+        # Check against locked decisions (conflict vs uncertain vs compatible mention)
         violation_check = self.decisions.check_violation(
             f"Modifying {filepath}: {change_description}"
         )
         result["related_decisions"] = violation_check.get("related_decisions", [])
+        result["uncertain_decisions"] = violation_check.get("uncertain_decisions", [])
         if violation_check["has_violations"]:
             for v in violation_check["violations"]:
                 result["warnings"].append({
                     "type": "locked_decision_conflict",
                     "decision_id": v["decision_id"],
                     "decision_title": v["decision_title"],
-                    "confidence": v.get("confidence", 0.8),
+                    "confidence": v.get("confidence", "medium"),
                     "reason": v.get("reason", ""),
                     "message": (
                         f"This change may conflict with locked decision: "
                         f"{v['decision_title']} ({v.get('reason', '')})"
                     ),
                 })
+        for u in result["uncertain_decisions"]:
+            result["warnings"].append({
+                "type": "uncertain_decision_conflict",
+                "decision_id": u["decision_id"],
+                "decision_title": u["decision_title"],
+                "confidence": u.get("confidence", "medium"),
+                "message": (
+                    f"⚠️ Uncertain impact on '{u['decision_title']}': {u.get('reason', '')}"
+                ),
+            })
 
         # Surface unresolved/blocked tasks mentioning this file or module
         if filepath != "general":
@@ -285,17 +296,13 @@ class DriftDetector:
             "blocks": [],
         }
 
-        # Check architecture and pattern decisions
-        arch_decisions = self.decisions.list_decisions(
-            category="architecture", locked_only=True
-        )
-        pattern_decisions = self.decisions.list_decisions(
-            category="pattern", locked_only=True
-        )
-        all_locked = arch_decisions + pattern_decisions
+        # Check all locked decisions (architecture, pattern, stack, database, api, etc.)
+        all_locked = self.decisions.list_decisions(locked_only=True)
 
         if all_locked:
             violation = self.decisions.check_violation(description, "architecture")
+            result["related_decisions"] = violation.get("related_decisions", [])
+            result["uncertain_decisions"] = violation.get("uncertain_decisions", [])
             if violation["has_violations"]:
                 result["blocks"].append({
                     "type": "architecture_violation",
@@ -308,12 +315,21 @@ class DriftDetector:
                     ],
                 })
                 result["allowed"] = False
+            elif result["uncertain_decisions"]:
+                for u in result["uncertain_decisions"]:
+                    result["warnings"].append({
+                        "type": "uncertain_decision_conflict",
+                        "decision_id": u["decision_id"],
+                        "decision_title": u["decision_title"],
+                        "confidence": u.get("confidence", "medium"),
+                        "message": f"⚠️ Uncertain impact on '{u['decision_title']}': {u.get('reason', '')}",
+                    })
             else:
                 result["warnings"].append({
                     "type": "architecture_caution",
                     "message": (
-                        "⚠️ Architecture decisions are locked. This change "
-                        "doesn't directly conflict, but proceed with caution."
+                        "⚠️ Locked decisions exist. This change doesn't directly conflict, "
+                        "but proceed with caution."
                     ),
                 })
 
@@ -842,11 +858,38 @@ class DriftDetector:
                         ),
                     })
 
-        # 3. Blast-radius check: use Serena referencing_paths when passed, else pure-stdlib local caller scan
-        effective_refs = referencing_paths
-        caller_source = "serena_lsp" if referencing_paths is not None else "local_scan"
-        if effective_refs is None and operation in ("rename", "replace", "delete"):
-            effective_refs = self._find_local_callers(norm_symbol, exclude_rel=norm_file)
+        # 3. Blast-radius check: use Serena referencing_paths when passed, else approximate local regex scan
+        if referencing_paths is not None:
+            effective_refs = referencing_paths
+            caller_source = "serena_lsp"
+            result["caller_scan"] = {
+                "source": "serena_lsp",
+                "confidence": "semantic_lsp",
+                "complete": True,
+            }
+        elif operation in ("rename", "replace", "delete"):
+            scan_info = self._find_local_callers(norm_symbol, exclude_rel=norm_file)
+            effective_refs = scan_info["callers"]
+            caller_source = "local_regex_heuristic"
+            result["caller_scan"] = {
+                "source": "local_regex_heuristic",
+                "confidence": scan_info["confidence"],
+                "files_scanned": scan_info["files_scanned"],
+                "truncated": scan_info["truncated"],
+                "complete": scan_info["complete"],
+                "note": scan_info["note"],
+            }
+            result["warnings"].append({
+                "type": "approximate_caller_scan",
+                "message": (
+                    f"⚠️ {scan_info['note']} "
+                    f"(scanned {scan_info['files_scanned']} files; truncated={scan_info['truncated']})."
+                ),
+            })
+        else:
+            effective_refs = None
+            caller_source = "none"
+            result["caller_scan"] = {"source": "none", "confidence": "none", "complete": True}
         result["caller_source"] = caller_source
 
         if effective_refs is not None:
@@ -885,11 +928,12 @@ class DriftDetector:
         # 4. Locked decision conflict check
         viol = self.decisions.check_violation(f"{operation} {norm_file}:{norm_symbol} {intent}")
         result["related_decisions"] = viol.get("related_decisions", [])
+        result["uncertain_decisions"] = viol.get("uncertain_decisions", [])
         for v in viol.get("violations", []):
             result["warnings"].append({
                 "type": "locked_decision_conflict",
                 "decision_id": v["decision_id"],
-                "confidence": v.get("confidence", 0.8),
+                "confidence": v.get("confidence", "medium"),
                 "message": f"⚠️ May conflict with locked decision: {v['decision_title']}",
             })
 
@@ -904,11 +948,12 @@ class DriftDetector:
         self._log_drift_event("symbol_change", result, severity)
         return result
 
-    def _find_local_callers(self, symbol: str, exclude_rel: str = "", max_files: int = 400) -> list:
-        """Pure-stdlib cross-file caller scanner fallback when Serena LSP isn't active."""
+    def _find_local_callers(self, symbol: str, exclude_rel: str = "", max_files: int = 400) -> dict:
+        """Approximate regex caller scanner fallback when Serena LSP isn't active."""
+        note = "Local regex scan is approximate (may miss aliases, dynamic imports, or indirect dispatch)"
         leaf = symbol.split(".")[-1].strip()
         if len(leaf) < 2:
-            return []
+            return {"callers": [], "files_scanned": 0, "truncated": False, "complete": True, "confidence": "approximate", "note": note}
         pat = re.compile(rf"\b{re.escape(leaf)}\b")
         root = self.store.project_root
         code_exts = {
@@ -918,10 +963,11 @@ class DriftDetector:
         skip_dirs = ProjectScanner.SKIP_DIRS | {".strand"}
         matches = []
         scanned = 0
+        truncated = False
         stack = [root]
         cmp_excl = exclude_rel.lower() if os.name == "nt" else exclude_rel
 
-        while stack and scanned < max_files:
+        while stack:
             curr = stack.pop()
             try:
                 with os.scandir(curr) as it:
@@ -937,9 +983,13 @@ class DriftDetector:
                 elif entry.is_file(follow_symlinks=False):
                     if Path(entry.name).suffix.lower() not in code_exts:
                         continue
+                    if scanned >= max_files:
+                        truncated = True
+                        break
                     scanned += 1
                     try:
                         if entry.stat().st_size > 262_144:
+                            truncated = True
                             continue
                         rel = Path(entry.path).resolve().relative_to(root.resolve()).as_posix()
                     except (OSError, ValueError):
@@ -952,11 +1002,16 @@ class DriftDetector:
                         continue
                     if pat.search(txt):
                         matches.append(rel)
-                        if len(matches) >= 25:
-                            return matches
-                    if scanned >= max_files:
-                        break
-        return matches
+            if truncated:
+                break
+        return {
+            "callers": matches,
+            "files_scanned": scanned,
+            "truncated": truncated,
+            "complete": not truncated,
+            "confidence": "approximate",
+            "note": note,
+        }
 
     def _find_related_tasks(self, filepath: str, symbol: str = "") -> list:
         """Find unfinished tasks whose title or notes reference this file or symbol."""
