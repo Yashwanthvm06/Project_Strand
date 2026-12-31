@@ -2,30 +2,61 @@
 
 # 🧬 Strand DNA
 
-**Stop Gemini/GPT from rewriting what Claude already built when you hit rate limits.**
+**Keep AI coding models aligned on your stack, decisions, and progress when you switch sessions or hit rate limits.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-3776AB.svg)](https://www.python.org/downloads/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-63B950.svg)](https://modelcontextprotocol.io)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-7%20tools-blueviolet.svg)](#under-the-hood-7-tools-5-resources-2-prompts)
-[![Onboarding](https://img.shields.io/badge/Onboarding-~220%20tokens-orange.svg)](#ai-zip-onboarding-example)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-7%20tools-blueviolet.svg)](#under-the-hood-7-tools-7-resources-2-prompts)
+[![Onboarding](https://img.shields.io/badge/AI--Zip-~220%20tok%20baseline-orange.svg)](#ai-zip-onboarding-example)
 
-> **7 tools · ~220-token handoff · 233 KB runtime RAM · 100% local & offline (zero API keys, zero vector DB)**
+> **7 tools · 7 resources · 2 prompts · 100% local & offline (zero API keys, zero vector DB)**
 
 ![Strand DNA Demo](assets/demo.gif)
 
 ---
 
-## ⚡ 1-Click Install & Zero-Clone Quick Start
+## ✨ Key Advantages of Strand DNA
 
-### Option A: 1-Click IDE Install
+- **Cross-Model Continuity in One Call:** Compact `AI-Zip` onboarding (~220-token baseline; scales with locked rules and milestones) gives any incoming model your stack, locked decisions, progress, last completed session, and exact next task.
+- **Explicit Protection Levels (Honest & Transparent):**
+  - **Pre-edit checks** (`strand_check_drift`) warn on decision conflicts and flag competing stack changes, frozen paths, and locked spans.
+  - **Post-edit detection** (`git_audit`) inspects uncommitted edits, dependency manifest diffs, and SHA-256 function/span hashes.
+  - **Commit-time blocking** (`git_hook=True` / `python -m strand.hook install`) installs a local Git `pre-commit` hook that rejects commits touching frozen paths, tampered locked spans, or competing/removed approved dependencies.
+- **Zero-Token Auto Session Capture:** Captures compact Git + task deltas (`files_modified`, `diff_stat`, newly completed tasks, drift-block counts) with zero raw chat transcripts and zero LLM calls — optional `post-commit` hook captures every commit automatically.
+- **Clean, Zero-Bloat Local Storage:** Stores everything inside `.strand/` as compact JSON + auto-synced `.strand/STRAND.md` using only Python stdlib + `mcp>=2.0.0`, atomic `os.replace()` writes, and cross-process `.strand.lock` file locking.
+- **Dependency-Gated Task Planning:** Milestones and tasks support validated `depends_on` DAGs with cycle detection and prerequisite completion gating.
+- **Function/Span Locking + Symbol-Change Gate:** Python `ast` + JS/TS lexer span hashing, plus a `symbol_change` gate with caller blast-radius checks for LSP-backed symbol tools.
+- **A2A-Compatible Handoff Envelopes:** Exports and validates structured `strand.a2a.handoff/v1` `AgentCard` + `Task`/`Artifact` bundles (`TextPart` + `DataPart` with integrity digest).
+- **Offline Synonym Search & Global Rules:** Weighted keyword/synonym search across decisions, tasks, stack, guidelines, and sessions, plus optional cross-project rules in `~/.strand/global_dna.json`.
 
-- **Cursor:** [`Add Strand DNA to Cursor`](cursor://anysphere.cursor-deeplink/mcp/install?name=strand-dna&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyItLXF1aWV0Iiwic3RyYW5kLWRuYSJdfQ==)
-- **VS Code:** [`Add Strand DNA to VS Code`](vscode:mcp/install?%7B%22name%22%3A%22strand-dna%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22--quiet%22%2C%22strand-dna%22%5D%7D)
+---
 
-### Option B: `uvx` (Recommended — No Clone Needed)
+## ⚡ Quick Start
 
-**Claude Desktop / Cursor / Windsurf / Antigravity (`~/.gemini/config/mcp_config.json`):**
+### Option A: Local Development / Clone (Available Now)
+
+```bash
+git clone https://github.com/Yashwanthvm06/Project_Strand.git
+cd Project_Strand
+pip install -e .
+python test_strand.py
+```
+
+Configure your MCP client (**Claude Desktop / Cursor / Windsurf / Antigravity `~/.gemini/config/mcp_config.json`**):
+
+```json
+{
+  "mcpServers": {
+    "strand-dna": {
+      "command": "python",
+      "args": ["-m", "strand", "--project-root", "/path/to/your/project"]
+    }
+  }
+}
+```
+
+### Option B: `uvx` (Once Published to PyPI)
 
 ```json
 {
@@ -36,11 +67,6 @@
     }
   }
 }
-```
-
-**Claude Code CLI:**
-```bash
-claude mcp add strand-dna -- uvx --quiet strand-dna
 ```
 
 **VS Code (`.vscode/mcp.json`):**
@@ -56,44 +82,37 @@ claude mcp add strand-dna -- uvx --quiet strand-dna
 }
 ```
 
-> **GUI `PATH` tip:** If a desktop app reports `spawn uvx ENOENT`, replace `"uvx"` with the full path from `which uvx` (macOS/Linux) or `where uvx` (Windows).
+> **Path note:** Always pass `--project-root` (or `STRAND_PROJECT_ROOT`) in GUI apps so `.strand/` is created inside your repository, not the client's working directory.
 
 ### Option C: Docker (`ghcr.io`)
 ```bash
 docker run -i --rm -v "${PWD}:/workspace" ghcr.io/yashwanthvm06/strand-dna:latest
 ```
 
----
-
-## 🆚 Why Strand DNA vs. Alternatives?
-
-| Capability | **🧬 Strand DNA** | Plain `CLAUDE.md` | Generic Memory MCP (`mcp/memory`, `mem0`) | `claude-task-master` |
-|---|---|---|---|---|
-| **Survives Claude → Gemini → GPT switches** | ✅ **~220-token `AI-Zip`** | ⚠️ Often ignored as files grow | ⚠️ Noisy retrieval | ⚠️ Large task trees |
-| **Blocks competing frameworks** (`vue` in `React`, `flask` in `FastAPI`) | ✅ **BLOCKED** | ❌ Passive text | ❌ None | ❌ None |
-| **SHA-256 function/span locks** (`auth.py:login`) | ✅ **BLOCKED on tamper** | ❌ None | ❌ None | ❌ None |
-| **Git-diff post-edit audit (`git_audit`)** | ✅ **Catches silent edits** | ❌ None | ❌ None | ❌ None |
-| **Dependency-gated tasks (`depends_on`)** | ✅ **Yes** | ❌ None | ❌ None | ✅ Yes |
-| **Zero API keys / Zero Vector DB** | ✅ **100% local `.strand/`** | ✅ Yes | ❌ Vector DB / APIs | ❌ Needs LLM keys |
+### Optional: Install Git Enforcement & Auto-Capture Hooks
+```bash
+python -m strand.hook install --root /path/to/your/project --post-commit
+```
+Or ask your AI to run `strand_setup(..., git_hook=True)`.
 
 ---
 
-## 💬 Just Talk Normally (No Commands to Memorize)
+## 💬 Just Talk Normally
 
-You don't need to type tool names. Talk in plain English—the AI handles Strand in the background:
+You don't need to memorize tool names. Speak in plain English and the AI drives Strand in the background:
 
-| What You Say | What Strand Does Automatically |
+| What You Say | What Strand Does |
 |---|---|
-| *"Start tracking this project"* | Scans repo, detects stack, creates `.strand/` + optional `CLAUDE.md`/`.cursorrules` |
-| *"Lock PostgreSQL and freeze `auth.py:login`"* | Locks decision + SHA-256 hashes `login()` so no AI can alter it |
-| *"I hit my limit, switching to Gemini"* | Saves session summary & generates a compact handoff |
-| *"Continue the project"* (in a new AI) | New AI loads `AI-Zip` DNA, frozen spans, and next unblocked task |
+| *"Start tracking this project and enable git hooks"* | Scans repo, creates `.strand/`, optionally writes `CLAUDE.md`/`.cursorrules`, and installs `pre-commit`/`post-commit` hooks |
+| *"Lock PostgreSQL and freeze `auth.py:login`"* | Records locked decision + hashes `login()` for drift checks & commit auditing |
+| *"I hit my limit, switching to Gemini"* | Auto-captures delta summary & produces a compact handoff |
+| *"Continue the project"* (in a new session) | Loads `AI-Zip` state, locked rules, blockers, and next unblocked task |
 
 ---
 
-## 🧬 `AI-Zip` Onboarding Example (~220 Tokens)
+## 🧬 `AI-Zip` Onboarding Example
 
-Instead of dumping a 10,000-token directory tree, a new AI receives this dense ~840-character briefing:
+On a small project, `strand_session(action="start")` returns a compact briefing (~840 chars / ~210–220 tokens baseline; grows linearly with rules and milestones):
 
 ```text
 SESSION:sess_4fb31d81
@@ -110,19 +129,19 @@ RULES: Work from NEXT | Respect LOCKS | `strand_check_drift` before arch/dep/git
 
 ---
 
-## 🔧 Under the Hood (7 Tools, 5 Resources, 2 Prompts)
+## 🔧 Under the Hood (7 Tools, 7 Resources, 2 Prompts)
 
 | Tool | Purpose |
 |---|---|
-| `strand_setup` | Initialize Strand DNA (`auto_rules=True` adds `CLAUDE.md`/`.cursorrules`) or `rescan` |
-| `strand_session` | `start` (onboard), `end`, `handoff`, or `status` |
-| `strand_dna` | `get`, `approve`, `update`, `add_guideline`, `add_constraint`, `freeze`/`unfreeze` (paths & `file:func` spans), `global_rule`, `search` |
-| `strand_decisions` | `lock`, `unlock` (requires `confirm_user_approved=True`), or `list` |
+| `strand_setup` | Initialize (`auto_rules=True`, `git_hook=True`) or `rescan` |
+| `strand_session` | `start`, `end` (auto-captures delta when fields omitted), `handoff` (`summary="a2a"` for A2A JSON), `ingest_handoff`, or `status` |
+| `strand_dna` | `get` (`full=True` for full JSON), `approve`, `update`, `add_guideline`, `add_constraint`, `freeze`/`unfreeze` (paths & `file:symbol` spans), `global_rule`, `search` |
+| `strand_decisions` | `lock`, `unlock` (`confirm_user_approved=True`), or `list` |
 | `strand_progress` | `report`, `add_milestone`, `add_task` (`depends_on`), or `update_task` |
-| `strand_check_drift` | `file_change`, `dependency`, `architecture`, `git_audit`, or `general` |
+| `strand_check_drift` | `file_change`, `dependency`, `architecture`, `symbol_change`, `git_audit`, or `general` |
 | `strand_drift_log` | View recent drift blocks and warnings |
 
-- **5 MCP Resources:** `strand://project/dna`, `progress`, `decisions`, `sessions`, `onboarding`
+- **7 MCP Resources:** `strand://project/dna`, `progress`, `decisions`, `sessions`, `onboarding`, `agent-card`, `handoff-a2a`
 - **2 MCP Prompts:** `onboard`, `handoff`
 
 ---
@@ -131,31 +150,30 @@ RULES: Work from NEXT | Respect LOCKS | `strand_check_drift` before arch/dep/git
 
 ```text
 your-project/.strand/          strand/
-├── project_dna.json           ├── ports.py         # StrandStorePort (Protocol)
-├── decisions.json             ├── store.py         # Mtime-cached JSON + STRAND.md sync
-├── progress.json              ├── scanner.py       # os.scandir() stack & key-file detector
-├── sessions.json              ├── dna.py           # Compact DNA, SHA-256 spans, synonym search
-├── drift_log.json             ├── decisions.py     # Decision lock & stopword-filtered checks
-└── STRAND.md                  ├── progress.py      # Milestones & depends_on DAG
-                               ├── onboarding.py    # ~220-token AI-Zip briefing + Global DNA
-                               ├── drift.py         # Pre/post-edit & git_audit enforcement
-                               └── server.py        # Lazy DI container, 7 tools, 5 resources, 2 prompts
+├── project_dna.json           ├── __init__.py       # Package version & metadata
+├── decisions.json             ├── __main__.py       # Entrypoint: python -m strand
+├── progress.json              ├── ports.py          # StrandStorePort (Protocol)
+├── sessions.json              ├── store.py          # Atomic os.replace + .strand.lock + STRAND.md sync
+├── drift_log.json             ├── scanner.py        # Stack & key-file detector
+├── .strand.lock               ├── span_extractor.py # Python AST + JS/TS/C-like lexer
+└── STRAND.md                  ├── dna.py            # Compact DNA, spans, global rules, search
+                               ├── decisions.py      # Decision locks & keyword checks
+                               ├── progress.py       # Milestones, depends_on DAG, completion gate
+                               ├── capture.py        # Zero-token Git + task delta capture
+                               ├── onboarding.py     # AI-Zip briefing + blockers + Global DNA
+                               ├── drift.py          # Pre/post-edit, symbol_change & git_audit checks
+                               ├── hook.py           # Git pre-commit & post-commit CLI
+                               ├── a2a.py            # A2A AgentCard & handoff artifact adapter
+                               └── server.py         # Lazy DI container, 7 tools, 7 resources, 2 prompts
 ```
 
 ---
 
-## 🛠️ Local Development & Contributing
+## 🛠️ Verification
 
 ```bash
-git clone https://github.com/Yashwanthvm06/Project_Strand.git
-cd Project_Strand
-pip install -e .
 python test_strand.py
-```
-
-Verify via MCP Inspector:
-```bash
-npx @modelcontextprotocol/inspector uvx --quiet strand-dna
+npx @modelcontextprotocol/inspector python -m strand --project-root /path/to/your/project
 ```
 
 ## 📄 License
