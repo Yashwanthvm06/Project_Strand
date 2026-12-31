@@ -137,7 +137,7 @@ class ProjectScanner:
 
     DB_INDICATORS = {
         "mongodb": "MongoDB",
-        "mongoose": "MongoDB (Mongoose)",
+        "mongoose": "MongoDB",
         "pg": "PostgreSQL",
         "postgres": "PostgreSQL",
         "mysql": "MySQL",
@@ -156,7 +156,7 @@ class ProjectScanner:
         "objection": "Objection.js",
         "psycopg2": "PostgreSQL",
         "pymongo": "MongoDB",
-        "motor": "MongoDB (async)",
+        "motor": "MongoDB",
         "tortoise-orm": "Tortoise ORM",
         "peewee": "Peewee ORM",
         "supabase": "Supabase",
@@ -265,20 +265,11 @@ class ProjectScanner:
         result["dependencies"]["node"] = sorted(all_deps.keys())
 
         for dep_name in all_deps:
-            # Check exact match first, then substring
-            if dep_name in self.FRAMEWORK_DEPS:
-                result["frameworks"].append(self.FRAMEWORK_DEPS[dep_name])
-            if dep_name in self.DB_INDICATORS:
-                result["databases"].append(self.DB_INDICATORS[dep_name])
-
-            # Fallback: substring matching for less common variants
             dep_lower = dep_name.lower()
-            for key, framework in self.FRAMEWORK_DEPS.items():
-                if key in dep_lower and framework not in result["frameworks"]:
-                    result["frameworks"].append(framework)
-            for key, db in self.DB_INDICATORS.items():
-                if key in dep_lower and db not in result["databases"]:
-                    result["databases"].append(db)
+            if dep_lower in self.FRAMEWORK_DEPS:
+                result["frameworks"].append(self.FRAMEWORK_DEPS[dep_lower])
+            if dep_lower in self.DB_INDICATORS:
+                result["databases"].append(self.DB_INDICATORS[dep_lower])
 
         # Detect project metadata
         if pkg.get("name"):
@@ -291,11 +282,11 @@ class ProjectScanner:
             return
 
         try:
-            with open(req_txt, "r", encoding="utf-8") as f:
+            with open(req_txt, "r", encoding="utf-8-sig") as f:
                 raw_deps = []
                 for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#") and not line.startswith("-"):
+                    line = line.split("#", 1)[0].split(";", 1)[0].strip()
+                    if line and not line.startswith("-"):
                         # Strip version specifiers
                         dep = line.split("==")[0].split(">=")[0].split("<=")[0]
                         dep = dep.split("~=")[0].split("!=")[0].split("[")[0].strip()
@@ -339,7 +330,7 @@ class ProjectScanner:
                 if name == ".github":
                     tree[".github/"] = "CI"
                 continue
-            if name in self.SKIP_DIRS:
+            if name in self.SKIP_DIRS or name.endswith(".egg-info"):
                 continue
             if count >= 25:
                 tree["..."] = "more"

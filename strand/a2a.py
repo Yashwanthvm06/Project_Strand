@@ -1,7 +1,8 @@
 """
 🧬 Strand DNA — A2A (Agent2Agent) Handoff Artifact Adapter
 Pure-stdlib implementation of A2A-compatible AgentCard and Task/Artifact
-handoff envelopes (`strand.a2a.handoff/v1`) with SHA-256 tamper digests.
+handoff envelopes (`strand.a2a.handoff/v1`) with an unkeyed SHA-256
+integrity digest (detects accidental corruption/edits; NOT cryptographic signing).
 """
 
 from datetime import datetime
@@ -170,6 +171,29 @@ def validate_handoff_artifact(artifact: Dict[str, Any]) -> Tuple[bool, List[str]
         if req not in data_part:
             errors.append(f"Missing required DataPart field: '{req}'")
 
+    if "session" in data_part and not isinstance(data_part["session"], dict):
+        errors.append("DataPart field 'session' must be an object.")
+    if "dna_compact" in data_part and not isinstance(data_part["dna_compact"], dict):
+        errors.append("DataPart field 'dna_compact' must be an object.")
+    if "locked_decisions" in data_part:
+        ld = data_part["locked_decisions"]
+        if not isinstance(ld, list) or not all(
+            isinstance(d, dict) and isinstance(d.get("id"), str)
+            and isinstance(d.get("title", ""), str)
+            and isinstance(d.get("description", ""), str)
+            for d in ld
+        ):
+            errors.append("DataPart field 'locked_decisions' must be a list of decision objects with string IDs.")
+    if "progress" in data_part:
+        pr = data_part["progress"]
+        if not isinstance(pr, dict):
+            errors.append("DataPart field 'progress' must be an object.")
+        elif "overall_progress" in pr and (
+            isinstance(pr["overall_progress"], bool)
+            or not isinstance(pr["overall_progress"], (int, float))
+        ):
+            errors.append("DataPart field 'progress.overall_progress' must be a number.")
+
     return (len(errors) == 0), errors
 
 
@@ -177,28 +201,70 @@ def ingest_handoff_artifact(
     store: StrandStorePort,
     artifact: Dict[str, Any],
     incoming_model: str = "incoming-agent",
+    force: bool = False,
 ) -> Dict[str, Any]:
-    """Validate an A2A handoff artifact, detect conflicts, and record arrival."""
+    """Validate an A2A handoff artifact, reject conflicts unless force=True, and record arrival."""
     ok, errors = validate_handoff_artifact(artifact)
     if not ok:
         return {"accepted": False, "errors": errors, "conflicts": []}
 
     parts = artifact["artifacts"][0]["parts"]
-    data_part = next(p["data"] for p in parts if p.get("kind") == "data")
-    local_decs = {d["id"] for d in store.read_decisions().get("decisions", []) if d.get("locked")}
-    incoming_decs = {d["id"] for d in data_part.get("locked_decisions", []) if "id" in d}
+    data_part = next(p["data"] for p in parts if isinstance(p, dict) and p.get("kind") == "data")
+    local_locked = {
+        d["id"]: d for d in store.read_decisions().get("decisions", []) if d.get("locked")
+    }
+    incoming_locked = {
+        d["id"]: d for d in data_part["locked_decisions"] if isinstance(d, dict) and "id" in d
+    }
 
-    conflicts = []
-    missing_local = sorted(incoming_decs - local_decs)
+    conflicts: List[str] = []
+    missing_local = sorted(set(incoming_locked) - set(local_locked))
     if missing_local:
-        conflicts.append(f"Incoming references locked decisions not in local store: {', '.join(missing_local)}")
+        conflicts.append(
+            f"Incoming references locked decisions not in local store: {', '.join(missing_local)}"
+        )
+    missing_incoming = sorted(set(local_locked) - set(incoming_locked))
+    if missing_incoming:
+        conflicts.append(
+            f"Incoming omits local locked decisions: {', '.join(missing_incoming)}"
+        )
+    for did in sorted(set(local_locked) & set(incoming_locked)):
+        loc, inc = local_locked[did], incoming_locked[did]
+        for field in ("title", "description", "category"):
+            if field in inc and inc.get(field) != loc.get(field):
+                conflicts.append(f"Locked decision '{did}' differs in '{field}'.")
+                break
+
+    # Compare compact tech stack and frozen_paths
+    local_compact = DNAGenerator(store).get_compact_dna()
+    inc_compact = data_part["dna_compact"]
+    loc_stack = local_compact.get("tech_stack", {})
+    inc_stack = inc_compact.get("tech_stack", {})
+    if isinstance(inc_stack, dict):
+        for key in ("languages", "frameworks", "databases"):
+            if key in inc_stack and isinstance(inc_stack[key], list):
+                if set(inc_stack[key]) != set(loc_stack.get(key, [])):
+                    conflicts.append(f"Tech stack '{key}' differs between local and incoming DNA.")
+    if isinstance(inc_compact.get("frozen_paths"), list):
+        if set(inc_compact["frozen_paths"]) != set(local_compact.get("frozen_paths", [])):
+            conflicts.append("frozen_paths differ between local and incoming DNA.")
+
+    source_model = data_part["session"].get("source_model", "unknown")
+    progress_val = data_part["progress"].get("overall_progress", 0.0)
+    if conflicts and not force:
+        return {
+            "accepted": False,
+            "source_model": source_model,
+            "progress": progress_val,
+            "conflicts": conflicts,
+        }
 
     gate = OnboardingGate(store)
     sess = gate.start_session(incoming_model)
     return {
         "accepted": True,
         "session_id": sess["id"],
-        "source_model": data_part["session"].get("source_model", "unknown"),
-        "progress": data_part["progress"].get("overall_progress", 0.0),
+        "source_model": source_model,
+        "progress": progress_val,
         "conflicts": conflicts,
     }

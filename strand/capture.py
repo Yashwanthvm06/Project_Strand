@@ -24,6 +24,8 @@ def _run_git(root: Path, args: List[str]) -> Optional[str]:
             cwd=str(root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         return proc.stdout if proc.returncode == 0 else None
@@ -68,9 +70,9 @@ def capture_session_delta(
     diff_stat = ""
 
     if from_last_commit:
-        names = _run_git(root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])
+        names = _run_git(root, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD"])
         if names:
-            files = [ln.strip() for ln in names.splitlines() if ln.strip() and not ln.startswith(".strand")][:10]
+            files = [ln.strip() for ln in names.splitlines() if ln.strip() and not ln.lower().startswith(".strand")][:10]
         stat_raw = _run_git(root, ["show", "--shortstat", "--format=", "HEAD"]) or ""
         diff_stat = _parse_shortstat(stat_raw)
         commit_msg = (_run_git(root, ["log", "-1", "--pretty=%s"]) or "").strip()[:120]
@@ -81,35 +83,35 @@ def capture_session_delta(
                 path = line[3:].strip().strip('"')
                 if " -> " in path:
                     path = path.split(" -> ")[-1]
-                if path and not path.startswith(".strand"):
+                if path and not path.lower().startswith(".strand"):
                     files.append(path)
         files = files[:10]
         stat_raw = _run_git(root, ["diff", "--shortstat", "HEAD"]) or ""
         diff_stat = _parse_shortstat(stat_raw)
         commit_msg = ""
 
-    # Tasks newly completed since baseline
-    prev_done = set((baseline or {}).get("completed_task_ids", []))
+    # Only attribute tasks/drift deltas when a session baseline was captured
     tasks_done: List[str] = []
-    try:
-        for ms in store.read_progress().get("milestones", []):
-            for t in ms.get("tasks", []):
-                if t.get("status") == "completed" and t["id"] not in prev_done:
-                    tasks_done.append(t["title"])
-    except Exception:
-        pass
-    tasks_done = tasks_done[:6]
-
-    # Drift blocks since baseline
-    prev_drift = int((baseline or {}).get("drift_count", 0))
     drift_blocks = 0
-    try:
-        events = store.read_drift_log().get("drift_events", [])
-        for ev in events[prev_drift:]:
-            if ev.get("severity") == "critical":
-                drift_blocks += 1
-    except Exception:
-        pass
+    if baseline is not None:
+        prev_done = set(baseline.get("completed_task_ids", []))
+        try:
+            for ms in store.read_progress().get("milestones", []):
+                for t in ms.get("tasks", []):
+                    if t.get("status") == "completed" and t["id"] not in prev_done:
+                        tasks_done.append(t["title"])
+        except Exception:
+            pass
+        tasks_done = tasks_done[:6]
+
+        prev_drift = int(baseline.get("drift_count", 0))
+        try:
+            events = store.read_drift_log().get("drift_events", [])
+            for ev in events[prev_drift:]:
+                if ev.get("severity") == "critical":
+                    drift_blocks += 1
+        except Exception:
+            pass
 
     # Build crisp 1-line summary (0 LLM tokens!)
     parts = []

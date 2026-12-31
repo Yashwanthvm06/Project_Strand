@@ -116,7 +116,9 @@ class OnboardingGate:
         if global_path.exists():
             try:
                 with open(global_path, "r", encoding="utf-8") as gf:
-                    g_rules = json.load(gf).get("rules", [])
+                    raw_g = json.load(gf)
+                raw_rules = raw_g.get("rules", []) if isinstance(raw_g, dict) else []
+                g_rules = [r.strip() for r in raw_rules if isinstance(r, str) and r.strip()] if isinstance(raw_rules, list) else []
                 if g_rules:
                     briefing.append(f"GLOBAL: {'; '.join(g_rules)}")
             except (IOError, json.JSONDecodeError):
@@ -191,22 +193,46 @@ class OnboardingGate:
         """
         End a session and log what was accomplished.
         When auto_capture=True, fills missing summary/files/work_done from
-        a deterministic zero-token Git + task delta.
+        a deterministic zero-token Git + task delta computed OUTSIDE the lock.
         """
+        # Read target session outside the write lock to avoid blocking other agents during git subprocesses
+        sess_data = self.store.read_sessions()
+        target = next((s for s in sess_data.get("sessions", []) if s["id"] == session_id), None)
+        if target is None:
+            raise ValueError(f"Session not found: {session_id}")
+
+        already_ended = target.get("ended_at") is not None
+        need_capture = (
+            auto_capture
+            and not already_ended
+            and (not summary or not files_modified or not work_done)
+        )
+        delta = (
+            capture_session_delta(self.store, baseline=target.get("baseline"))
+            if need_capture
+            else {}
+        )
+
         def _mut(data: dict) -> dict:
             for s in data["sessions"]:
                 if s["id"] == session_id:
-                    baseline = s.pop("baseline", None)
-                    s["ended_at"] = datetime.now().isoformat()
-                    delta = (
-                        capture_session_delta(self.store, baseline=baseline)
-                        if auto_capture and (not summary or not files_modified or not work_done)
-                        else {}
-                    )
-                    s["summary"] = summary or str(delta.get("summary", ""))
-                    s["work_done"] = work_done if work_done else list(delta.get("work_done", []))
-                    s["files_modified"] = files_modified if files_modified else list(delta.get("files_modified", []))
-                    s["diff_stat"] = str(delta.get("diff_stat", ""))
+                    s.pop("baseline", None)
+                    was_ended = s.get("ended_at") is not None
+                    s["ended_at"] = s.get("ended_at") or datetime.now().isoformat()
+                    if summary:
+                        s["summary"] = summary
+                    elif not was_ended or not s.get("summary"):
+                        s["summary"] = str(delta.get("summary", s.get("summary", "")))
+                    if work_done:
+                        s["work_done"] = list(work_done)
+                    elif not was_ended or not s.get("work_done"):
+                        s["work_done"] = list(delta.get("work_done", s.get("work_done", [])))
+                    if files_modified:
+                        s["files_modified"] = list(files_modified)
+                    elif not was_ended or not s.get("files_modified"):
+                        s["files_modified"] = list(delta.get("files_modified", s.get("files_modified", [])))
+                    if delta.get("diff_stat"):
+                        s["diff_stat"] = str(delta["diff_stat"])
                     return s
             raise ValueError(f"Session not found: {session_id}")
 

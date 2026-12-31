@@ -18,6 +18,14 @@ from .ports import StrandStorePort
 from .decisions import DecisionLock
 
 
+def _norm_rel(path: str) -> str:
+    """Normalize a relative path without mangling dotfiles like .env or .github."""
+    raw = path.replace("\\", "/").strip()
+    while raw.startswith("./"):
+        raw = raw[2:]
+    return raw.rstrip("/")
+
+
 class DriftDetector:
     """
     Monitors and detects architectural drift — when an AI tries to change
@@ -30,6 +38,20 @@ class DriftDetector:
     def __init__(self, store: StrandStorePort):
         self.store = store
         self.decisions = DecisionLock(store)
+
+    def _canonical_rel(self, filepath: str) -> str:
+        """Resolve absolute or '..'-containing paths relative to project_root."""
+        if filepath == "general":
+            return "general"
+        raw = filepath.replace("\\", "/").strip()
+        root = self.store.project_root.resolve()
+        cand = Path(raw)
+        is_abs = cand.is_absolute() or raw.startswith("/") or (len(raw) > 1 and raw[1] == ":")
+        try:
+            resolved = cand.resolve() if is_abs else (root / raw).resolve()
+            return resolved.relative_to(root).as_posix()
+        except (ValueError, OSError):
+            return _norm_rel(raw)
 
     # ── File Change Check ────────────────────────────────────────────
 
@@ -51,11 +73,11 @@ class DriftDetector:
             "blocks": [],
         }
 
-        # Check if path is in frozen_paths (case-insensitive on Windows)
-        norm_path = filepath.replace("\\", "/").lstrip("./")
+        # Check if path is in frozen_paths (canonicalized; case-insensitive on Windows)
+        norm_path = self._canonical_rel(filepath)
         cmp_path = norm_path.lower() if os.name == "nt" else norm_path
         for frozen in dna.get("frozen_paths", []):
-            norm_frozen = frozen.replace("\\", "/").lstrip("./").rstrip("/")
+            norm_frozen = _norm_rel(frozen)
             cmp_frozen = norm_frozen.lower() if os.name == "nt" else norm_frozen
             if cmp_path == cmp_frozen or cmp_path.startswith(cmp_frozen + "/"):
                 result["blocks"].append({
@@ -322,6 +344,8 @@ class DriftDetector:
                 cwd=root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
         except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -343,28 +367,66 @@ class DriftDetector:
             return result
 
         result["is_git_repo"] = True
+        raw_lines = status_proc.stdout.splitlines()
+
+        # In pre-commit mode, block staged removal/corruption of Strand governance files
+        if staged_only:
+            tamper_blocks = self._check_staged_strand_tamper(root, raw_lines)
+            if tamper_blocks:
+                result["blocks"].extend(tamper_blocks)
+
         changed_files = []
         deleted_files = set()
-        for line in status_proc.stdout.splitlines():
+        for line in raw_lines:
             if staged_only:
                 parts = line.split("\t")
                 if len(parts) >= 2:
                     st_code = parts[0].strip()
-                    path = parts[-1].strip().strip('"')
-                    if not path.startswith(".strand"):
-                        changed_files.append(path)
-                        if st_code.startswith("D"):
-                            deleted_files.add(path)
+                    if st_code.startswith(("R", "C")) and len(parts) >= 3:
+                        old_path = _norm_rel(parts[1].strip('"'))
+                        new_path = _norm_rel(parts[2].strip('"'))
+                        if st_code.startswith("R") and not old_path.lower().startswith(".strand"):
+                            changed_files.append(old_path)
+                            deleted_files.add(old_path)
+                        if not new_path.lower().startswith(".strand"):
+                            changed_files.append(new_path)
+                    else:
+                        path = _norm_rel(parts[-1].strip('"'))
+                        if not path.lower().startswith(".strand"):
+                            changed_files.append(path)
+                            if st_code.startswith("D"):
+                                deleted_files.add(path)
             else:
                 if len(line) > 3:
                     path = line[3:].strip().strip('"')
                     if " -> " in path:
-                        path = path.split(" -> ")[-1]
-                    if not path.startswith(".strand"):
-                        changed_files.append(path)
+                        old_p, new_p = path.split(" -> ", 1)
+                        old_norm = _norm_rel(old_p.strip().strip('"'))
+                        new_norm = _norm_rel(new_p.strip().strip('"'))
+                        if not old_norm.lower().startswith(".strand"):
+                            changed_files.append(old_norm)
+                        if not new_norm.lower().startswith(".strand"):
+                            changed_files.append(new_norm)
+                    else:
+                        norm_p = _norm_rel(path)
+                        if not norm_p.lower().startswith(".strand"):
+                            changed_files.append(norm_p)
+
+        # Deduplicate while preserving order
+        seen_cf = set()
+        deduped_cf = []
+        for f in changed_files:
+            kf = f.lower() if os.name == "nt" else f
+            if kf not in seen_cf:
+                seen_cf.add(kf)
+                deduped_cf.append(f)
+        changed_files = deduped_cf
 
         result["modified_files"] = changed_files
         if not changed_files:
+            if result["blocks"]:
+                result["allowed"] = False
+                self._log_drift_event("git_audit", result, "critical")
             return result
 
         # Check modified files against key/config files & locked decisions
@@ -393,6 +455,8 @@ class DriftDetector:
                 cwd=root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             if diff_proc.returncode != 0:
@@ -463,6 +527,142 @@ class DriftDetector:
         self._log_drift_event("git_audit", result, severity)
         return result
 
+    def _check_staged_strand_tamper(self, root: str, staged_lines: list) -> list:
+        """Block commits that delete/corrupt .strand/ locks or decisions compared to HEAD."""
+        blocks = []
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if head_proc.returncode != 0:
+            return blocks
+
+        guarded = {".strand/project_dna.json", ".strand/decisions.json"}
+        for line in staged_lines:
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            st_code = parts[0].strip()
+            checks = []
+            if st_code.startswith(("R", "C")) and len(parts) >= 3:
+                checks.append((_norm_rel(parts[1].strip('"')), st_code.startswith("R")))
+                checks.append((_norm_rel(parts[2].strip('"')), False))
+            else:
+                checks.append((_norm_rel(parts[-1].strip('"')), st_code.startswith("D")))
+
+            for rel, is_deleted in checks:
+                if rel.lower() not in guarded:
+                    continue
+                head_show = subprocess.run(
+                    ["git", "show", f"HEAD:{rel}"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                )
+                if head_show.returncode != 0:
+                    continue
+                if is_deleted:
+                    blocks.append({
+                        "type": "governance_tamper",
+                        "message": f"🚫 BLOCKED: Staged deletion of '{rel}' removes Strand governance state.",
+                    })
+                    continue
+                idx_show = subprocess.run(
+                    ["git", "show", f":{rel}"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                )
+                if idx_show.returncode != 0:
+                    blocks.append({
+                        "type": "governance_tamper",
+                        "message": f"🚫 BLOCKED: Unable to read staged '{rel}' for governance verification.",
+                    })
+                    continue
+                try:
+                    old_obj = json.loads(head_show.stdout)
+                    new_obj = json.loads(idx_show.stdout)
+                except json.JSONDecodeError:
+                    blocks.append({
+                        "type": "governance_tamper",
+                        "message": f"🚫 BLOCKED: Staged '{rel}' is invalid JSON.",
+                    })
+                    continue
+
+                if rel.lower().endswith("project_dna.json"):
+                    if old_obj.get("approved_by_user") and not new_obj.get("approved_by_user"):
+                        blocks.append({
+                            "type": "governance_tamper",
+                            "message": "🚫 BLOCKED: Staged '.strand/project_dna.json' clears approved_by_user.",
+                        })
+                    old_f = {_norm_rel(p) for p in old_obj.get("frozen_paths", []) if isinstance(p, str)}
+                    new_f = {_norm_rel(p) for p in new_obj.get("frozen_paths", []) if isinstance(p, str)}
+                    if os.name == "nt":
+                        old_map = {p.lower(): p for p in old_f}
+                        new_set = {p.lower() for p in new_f}
+                        dropped_f = sorted(v for k, v in old_map.items() if k not in new_set)
+                    else:
+                        dropped_f = sorted(old_f - new_f)
+                    if dropped_f:
+                        blocks.append({
+                            "type": "governance_tamper",
+                            "message": (
+                                f"🚫 BLOCKED: Staged '.strand/project_dna.json' removes frozen_paths: {', '.join(dropped_f)}. "
+                                "Human approval required (git commit --no-verify) to commit deliberate lock removal."
+                            ),
+                        })
+                    old_s = {
+                        (s.get("path"), s.get("symbol")): s.get("sha256")
+                        for s in old_obj.get("locked_spans", [])
+                        if isinstance(s, dict)
+                    }
+                    new_s = {
+                        (s.get("path"), s.get("symbol")): s.get("sha256")
+                        for s in new_obj.get("locked_spans", [])
+                        if isinstance(s, dict)
+                    }
+                    dropped_s = sorted(f"{p}:{sym}" for (p, sym), dig in old_s.items() if new_s.get((p, sym)) != dig)
+                    if dropped_s:
+                        blocks.append({
+                            "type": "governance_tamper",
+                            "message": (
+                                f"🚫 BLOCKED: Staged '.strand/project_dna.json' alters locked_spans: {', '.join(dropped_s)}. "
+                                "Human approval required (git commit --no-verify) to commit deliberate lock removal."
+                            ),
+                        })
+                elif rel.lower().endswith("decisions.json"):
+                    old_d = {
+                        d["id"]
+                        for d in old_obj.get("decisions", [])
+                        if isinstance(d, dict) and d.get("locked") and "id" in d
+                    }
+                    new_d = {
+                        d["id"]
+                        for d in new_obj.get("decisions", [])
+                        if isinstance(d, dict) and d.get("locked") and "id" in d
+                    }
+                    dropped_d = sorted(old_d - new_d)
+                    if dropped_d:
+                        blocks.append({
+                            "type": "governance_tamper",
+                            "message": (
+                                f"🚫 BLOCKED: Staged '.strand/decisions.json' unlocks or deletes locked decisions: {', '.join(dropped_d)}. "
+                                "Human approval required (git commit --no-verify) to commit deliberate unlock."
+                            ),
+                        })
+        return blocks
+
     def check_span_locks(
         self,
         target_path: Optional[str] = None,
@@ -475,11 +675,11 @@ class DriftDetector:
         dna = self.store.read_dna()
         spans = dna.get("locked_spans", [])
         if target_path:
-            norm_target = target_path.replace("\\", "/").lstrip("./")
+            norm_target = self._canonical_rel(target_path)
             cmp_target = norm_target.lower() if os.name == "nt" else norm_target
             spans = [
                 s for s in spans
-                if (s["path"].replace("\\", "/").lstrip("./").lower() if os.name == "nt" else s["path"].replace("\\", "/").lstrip("./")) == cmp_target
+                if (_norm_rel(s["path"]).lower() if os.name == "nt" else _norm_rel(s["path"])) == cmp_target
             ]
         result = {"allowed": True, "warnings": [], "blocks": []}
         if not spans:
@@ -487,16 +687,21 @@ class DriftDetector:
 
         gen = DNAGenerator(self.store)
         root = str(self.store.project_root)
+        cmp_deleted = {
+            (_norm_rel(p).lower() if os.name == "nt" else _norm_rel(p))
+            for p in (deleted_paths or set())
+        }
         for span in spans:
-            rel = span["path"].replace("\\", "/").lstrip("./")
+            rel = _norm_rel(span["path"])
+            cmp_rel = rel.lower() if os.name == "nt" else rel
             fpath = self.store.project_root / rel
             content_override = None
 
             if from_index:
-                if deleted_paths and rel in deleted_paths:
+                if cmp_rel in cmp_deleted:
                     result["blocks"].append({
                         "type": "locked_span_missing",
-                        "message": f"🚫 BLOCKED: Staged deletion of '{span['path']}' removes locked span '{span['symbol']}'.",
+                        "message": f"🚫 BLOCKED: Staged deletion or rename of '{span['path']}' removes locked span '{span['symbol']}'.",
                     })
                     continue
                 show_proc = subprocess.run(
@@ -504,14 +709,17 @@ class DriftDetector:
                     cwd=root,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                 )
                 if show_proc.returncode == 0:
                     content_override = show_proc.stdout
-                elif not fpath.is_file():
+                else:
+                    # Never fall back to disk when checking the staged Git index
                     result["blocks"].append({
                         "type": "locked_span_missing",
-                        "message": f"🚫 BLOCKED: File '{span['path']}' containing locked span '{span['symbol']}' is missing.",
+                        "message": f"🚫 BLOCKED: Locked span file '{span['path']}' is missing from the staged Git index.",
                     })
                     continue
             elif not fpath.is_file():
@@ -525,13 +733,23 @@ class DriftDetector:
                 snippet = gen._extract_span_text(fpath, span["symbol"], content_override=content_override)
                 digest = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
                 if digest != span["sha256"]:
-                    result["blocks"].append({
-                        "type": "locked_span_modified",
-                        "message": (
-                            f"🚫 BLOCKED: Locked span '{span['path']}:{span['symbol']}' "
-                            f"was modified (SHA-256 mismatch)."
-                        ),
-                    })
+                    canon_expected = span.get("canonical_sha256")
+                    if canon_expected and DNAGenerator._canonical_sha256(snippet) == canon_expected:
+                        result["warnings"].append({
+                            "type": "locked_span_whitespace_changed",
+                            "message": (
+                                f"⚠️ Locked span '{span['path']}:{span['symbol']}' has trailing-space/blank-line "
+                                f"formatting changes (canonical hash matches)."
+                            ),
+                        })
+                    else:
+                        result["blocks"].append({
+                            "type": "locked_span_modified",
+                            "message": (
+                                f"🚫 BLOCKED: Locked span '{span['path']}:{span['symbol']}' "
+                                f"was modified (SHA-256 mismatch)."
+                            ),
+                        })
             except ValueError:
                 result["blocks"].append({
                     "type": "locked_span_deleted",
@@ -557,11 +775,12 @@ class DriftDetector:
         rename_symbol, insert_before_symbol, insert_after_symbol).
         """
         dna = self.store.read_dna()
-        norm_file = filepath.replace("\\", "/").lstrip("./")
+        norm_file = self._canonical_rel(filepath)
         cmp_file = norm_file.lower() if os.name == "nt" else norm_file
+        norm_symbol = name_path.strip().strip("/").replace("/", ".")
         result = {
             "filepath": norm_file,
-            "name_path": name_path,
+            "name_path": norm_symbol,
             "operation": operation,
             "allowed": True,
             "warnings": [],
@@ -571,7 +790,7 @@ class DriftDetector:
         # 1. Frozen file/folder check
         frozen_list = dna.get("frozen_paths", [])
         for frozen in frozen_list:
-            nf = frozen.replace("\\", "/").lstrip("./").rstrip("/")
+            nf = _norm_rel(frozen)
             cf = nf.lower() if os.name == "nt" else nf
             if cmp_file == cf or cmp_file.startswith(cf + "/"):
                 result["blocks"].append({
@@ -582,15 +801,15 @@ class DriftDetector:
 
         # 2. Hierarchical locked_spans check (Class locks Class.method; insert warns)
         for span in dna.get("locked_spans", []):
-            sp = span["path"].replace("\\", "/").lstrip("./")
+            sp = _norm_rel(span["path"])
             cp = sp.lower() if os.name == "nt" else sp
             if cp != cmp_file:
                 continue
-            locked_sym = span["symbol"]
+            locked_sym = span["symbol"].strip().strip("/").replace("/", ".")
             is_match = (
-                name_path == locked_sym
-                or name_path.startswith(locked_sym + ".")
-                or locked_sym.startswith(name_path + ".")
+                norm_symbol == locked_sym
+                or norm_symbol.startswith(locked_sym + ".")
+                or locked_sym.startswith(norm_symbol + ".")
             )
             if is_match:
                 if operation.startswith("insert"):
@@ -608,28 +827,34 @@ class DriftDetector:
                     })
 
         # 3. Blast-radius check on callers from Serena find_referencing_symbols
-        if operation == "rename" and referencing_paths:
-            key_files = set(dna.get("architecture", {}).get("key_files", []))
-            for ref in referencing_paths:
-                rn = str(ref).replace("\\", "/").lstrip("./")
-                rc = rn.lower() if os.name == "nt" else rn
-                for frozen in frozen_list:
-                    nf = frozen.replace("\\", "/").lstrip("./").rstrip("/")
-                    cf = nf.lower() if os.name == "nt" else nf
-                    if rc == cf or rc.startswith(cf + "/"):
-                        result["blocks"].append({
-                            "type": "frozen_caller_blast_radius",
-                            "message": f"🚫 BLOCKED: Renaming '{name_path}' affects caller in frozen zone '{rn}'.",
+        if operation == "rename" and referencing_paths is not None:
+            if not isinstance(referencing_paths, (list, tuple)):
+                result["warnings"].append({
+                    "type": "invalid_referencing_paths",
+                    "message": "⚠️ referencing_paths must be a list of file paths; blast-radius check skipped.",
+                })
+            else:
+                key_files = set(dna.get("architecture", {}).get("key_files", []))
+                for ref in referencing_paths:
+                    rn = self._canonical_rel(str(ref))
+                    rc = rn.lower() if os.name == "nt" else rn
+                    for frozen in frozen_list:
+                        nf = _norm_rel(frozen)
+                        cf = nf.lower() if os.name == "nt" else nf
+                        if rc == cf or rc.startswith(cf + "/"):
+                            result["blocks"].append({
+                                "type": "frozen_caller_blast_radius",
+                                "message": f"🚫 BLOCKED: Renaming '{norm_symbol}' affects caller in frozen zone '{rn}'.",
+                            })
+                            break
+                    if Path(rn).name in key_files:
+                        result["warnings"].append({
+                            "type": "key_file_caller",
+                            "message": f"⚠️ Renaming '{norm_symbol}' affects key file '{rn}'.",
                         })
-                        break
-                if Path(rn).name in key_files:
-                    result["warnings"].append({
-                        "type": "key_file_caller",
-                        "message": f"⚠️ Renaming '{name_path}' affects key file '{rn}'.",
-                    })
 
         # 4. Locked decision conflict check
-        viol = self.decisions.check_violation(f"{operation} {norm_file}:{name_path} {intent}")
+        viol = self.decisions.check_violation(f"{operation} {norm_file}:{norm_symbol} {intent}")
         for v in viol.get("violations", []):
             result["warnings"].append({
                 "type": "locked_decision_conflict",
@@ -782,7 +1007,13 @@ class DriftDetector:
             "esbuild": "esbuild", "parcel": "Parcel",
         }
 
-        new_framework = package_to_framework.get(package_name.lower())
+        raw_pkg = package_name.strip().lower()
+        if raw_pkg.startswith("@"):
+            parts = raw_pkg.split("@")
+            base_pkg = "@" + parts[1] if len(parts) >= 2 else raw_pkg
+        else:
+            base_pkg = re.split(r"[=<>~!\[\s;@]", raw_pkg, maxsplit=1)[0]
+        new_framework = package_to_framework.get(base_pkg)
         if not new_framework:
             return None
 

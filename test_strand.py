@@ -269,7 +269,7 @@ def test_strand_end_to_end():
                 "    return x * 2\n"
             )
         entry_dec = gen.lock_span("decorated.py:cached_calc")
-        assert "@lru_cache" in gen._extract_span_text(Path(dec_py) if False else (store.project_root / "decorated.py"), "cached_calc")
+        assert "@lru_cache" in gen._extract_span_text(store.project_root / "decorated.py", "cached_calc")
         assert entry_dec["sha256"]
 
         # Real git pre-commit hook enforcement (blocks commit when locked span tampered)
@@ -344,9 +344,236 @@ def test_strand_end_to_end():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-if __name__ == "__main__":
-    test_strand_end_to_end()
-    # Also verify MCPServer tool + resource invocation
+def test_review_regressions():
+    """Regression tests covering all brutal-review security, parser, DAG, Git, and A2A fixes."""
+    from strand.a2a import export_handoff_artifact, ingest_handoff_artifact, validate_handoff_artifact, _canonical_digest
+    from strand.capture import capture_session_delta
+    from strand.hook import install as install_hook, status as hook_status, uninstall as uninstall_hook
+    from strand.scanner import ProjectScanner
+    from strand.span_extractor import extract_span_text
+    from pathlib import Path
+
+    tmp = tempfile.mkdtemp(prefix="strand_reg_")
+    try:
+        root = Path(tmp)
+        # 1. Scanner false-positives, MongoDB normalization, UTF-8 BOM + inline comments
+        (root / "package.json").write_text(
+            json.dumps({"name": "scan-test", "dependencies": {"sqlite3": "^5", "i18next": "^23", "preact": "^10", "mongoose": "^8"}}),
+            encoding="utf-8",
+        )
+        (root / "requirements.txt").write_text(
+            "\ufefffastapi>=0.110  # web framework\nmotor>=3.0; python_version >= '3.10'\n",
+            encoding="utf-8",
+        )
+        scan = ProjectScanner(tmp).scan()
+        assert "Lit" not in scan["frameworks"], f"sqlite3 falsely matched Lit: {scan['frameworks']}"
+        assert "Next.js" not in scan["frameworks"], f"i18next falsely matched Next.js: {scan['frameworks']}"
+        assert "React" not in scan["frameworks"], f"preact falsely matched React: {scan['frameworks']}"
+        assert "Preact" in scan["frameworks"]
+        assert "MongoDB" in scan["databases"] and "mongoose" not in scan["databases"] and "motor" not in scan["databases"]
+
+        # 2. Store cache rollback + ProgressTracker validation & reopening
+        store = StrandStore(tmp)
+        store.initialize()
+        gen = DNAGenerator(store)
+        gen.generate_dna("RegTest", "Test regressions", "Fix all")
+        gen.approve_dna()
+        pt = ProgressTracker(store)
+        ms = pt.add_milestone("M1", "", [])
+        t1 = pt.add_task(ms["id"], "Task 1")
+        t2 = pt.add_task(ms["id"], "Task 2", depends_on=[t1["id"]])
+        # Failed remove_task must NOT poison in-memory cache
+        try:
+            pt.remove_task(t1["id"])
+            raise AssertionError("Removing depended-on task must fail")
+        except ValueError:
+            pass
+        assert len(pt.get_progress()["milestones"][0]["tasks"]) == 2
+        pt.update_task(t1["id"], "completed", completed_by="claude")
+        pt.update_task(t1["id"], "in_progress")
+        reopened = next(t for t in pt.get_progress()["milestones"][0]["tasks"] if t["id"] == t1["id"])
+        assert reopened["completed_by"] is None, "Reopening task must clear completed_by"
+        pt.update_task(t1["id"], "completed", completed_by="claude")
+        pt.update_task(t2["id"], "completed", completed_by="claude")
+        try:
+            pt.update_milestone(ms["id"], status="not_started")
+            raise AssertionError("Resetting completed milestone to not_started must fail")
+        except ValueError:
+            pass
+        pt.remove_task(t2["id"])
+        pt.remove_task(t1["id"])
+        assert pt.get_progress()["milestones"][0]["status"] == "not_started", "Empty milestone must reset to not_started"
+
+        # Iterative DFS detects injected cycle without recursion
+        ms_cyc = pt.add_milestone("Cyc", "", ["A", "B"])
+        aid, bid = ms_cyc["tasks"][0]["id"], ms_cyc["tasks"][1]["id"]
+        clean_p = store.read_progress()
+        cyc_p = store.read_progress()
+        cyc_p["milestones"][-1]["tasks"][0]["depends_on"] = [bid]
+        cyc_p["milestones"][-1]["tasks"][1]["depends_on"] = [aid]
+        store.write_progress(cyc_p)
+        try:
+            pt.get_progress_report()
+            raise AssertionError("get_progress_report must detect DAG cycle")
+        except ValueError as e:
+            assert "cycle" in str(e).lower()
+        store.write_progress(clean_p)
+
+        # 3. Dotfile preservation, '.' rejection, protected update_dna keys
+        gen.freeze_path(".env")
+        gen.freeze_path("./.github/workflows")
+        assert ".env" in gen.get_dna()["frozen_paths"]
+        assert ".github/workflows" in gen.get_dna()["frozen_paths"]
+        for bad in (".", "./"):
+            try:
+                gen.freeze_path(bad)
+                raise AssertionError(f"Should reject {bad!r}")
+            except ValueError:
+                pass
+        for prot_key, prot_val in (("frozen_paths", []), ("locked_spans", []), ("approved_by_user", False)):
+            try:
+                gen.update_dna({prot_key: prot_val})
+                raise AssertionError(f"update_dna must block {prot_key}")
+            except ValueError:
+                pass
+
+        # 4. Span extractor precision fixes
+        js_file = root / "app.ts"
+        js_code = (
+            "class A {\n  save() { return 1; }\n}\n"
+            "class B {\n  other() { return 2; }\n}\n"
+            "const arrow = (x: number) =>\n  x + 1\n"
+            "const after = 42;\n"
+            "function rx() { return /}/g; }\n"
+            "function div(a: number, b: number) { return a++ / b; }\n"
+            "const first = 1; function second() { return 2; }\n"
+            "function callSite() { save(); }\n"
+        )
+        js_file.write_text(js_code, encoding="utf-8")
+        try:
+            extract_span_text(js_file, "99-105")
+            raise AssertionError("OOB line range must raise ValueError")
+        except ValueError:
+            pass
+        try:
+            extract_span_text(js_file, "5-1")
+            raise AssertionError("Inverted line range must raise ValueError")
+        except ValueError:
+            pass
+        try:
+            extract_span_text(js_file, "B.save")
+            raise AssertionError("B.save must NOT match A.save")
+        except ValueError:
+            pass
+        arrow_txt = extract_span_text(js_file, "arrow")
+        assert "after = 42" not in arrow_txt, f"ASI arrow swallowed next decl: {arrow_txt!r}"
+        assert "return /}/g;" in extract_span_text(js_file, "rx")
+        assert "a++ / b" in extract_span_text(js_file, "div")
+        second_txt = extract_span_text(js_file, "second")
+        assert second_txt.startswith("function second()"), f"Single-line backtrack: {second_txt!r}"
+
+        rs_file = root / "lib.rs"
+        rs_file.write_text("pub fn parse<'a>(s: &'a str) -> &'a str {\n    s\n}\n", encoding="utf-8")
+        assert "pub fn parse<'a>" in extract_span_text(rs_file, "parse")
+
+        go_file = root / "srv.go"
+        go_file.write_text("func (s *Srv) Handle() int {\n    return 1\n}\n", encoding="utf-8")
+        assert "func (s *Srv) Handle()" in extract_span_text(go_file, "Srv.Handle")
+
+        java_file = root / "Greeter.java"
+        java_file.write_text("public class Greeter {\n  public String greet() { return \"hi\"; }\n}\n", encoding="utf-8")
+        assert "public String greet()" in extract_span_text(java_file, "Greeter.greet")
+
+        # 5. Decisions 3-letter & dotted tokens
+        dec = DecisionLock(store)
+        dec.add_decision("JWT Auth", "Use JWT with Next.js", "architecture", locked=True)
+        assert dec.check_violation("Replace JWT in Next.js")["has_violations"] is True
+
+        # 6. Drift canonical paths, version-stripped deps, Serena '/' normalization, canonical whitespace hash
+        drift = DriftDetector(store)
+        gen.freeze_path("src/auth")
+        assert drift.check_file_change("src/../src/auth/login.ts", "edit")["allowed"] is False
+        assert drift.check_file_change(str(root / "src" / "auth" / "login.ts"), "edit")["allowed"] is False
+        assert drift.check_file_change(".env", "leak")["allowed"] is False
+        assert drift.check_dependency_change("add", "flask>=2.0", "python")["allowed"] is False
+
+        ws_py = root / "ws.py"
+        ws_py.write_text("def f():\n    return 1\n", encoding="utf-8")
+        gen.lock_span("ws.py:f")
+        ws_py.write_text("def f():   \n\n    return 1\n", encoding="utf-8")
+        ws_res = drift.check_span_locks(target_path="ws.py")
+        assert ws_res["allowed"] is True and any(w["type"] == "locked_span_whitespace_changed" for w in ws_res["warnings"])
+
+        sym_res = drift.check_symbol_change("ws.py", "/f", operation="replace", referencing_paths="invalid")
+        assert sym_res["allowed"] is False
+
+        # 7. Git pre-commit: git mv rename bypass, staged .strand tamper, missing index file (no disk fallback), hook uninstall
+        subprocess.run(["git", "init"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp, check=True, capture_output=True)
+        (root / "src" / "auth").mkdir(parents=True, exist_ok=True)
+        (root / "src" / "auth" / "login.ts").write_text("export const ok = true;\n", encoding="utf-8")
+        ws_py.write_text("def f():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src/auth/login.ts", "ws.py", ".strand/project_dna.json", ".strand/decisions.json"], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "baseline"], cwd=tmp, check=True, capture_output=True)
+
+        # git mv frozen file must be blocked
+        subprocess.run(["git", "mv", "src/auth/login.ts", "src/moved_login.ts"], cwd=tmp, check=True, capture_output=True)
+        mv_audit = drift.audit_git_changes(staged_only=True)
+        assert mv_audit["allowed"] is False, "git mv out of frozen zone must be blocked"
+        subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=tmp, check=True, capture_output=True)
+
+        # Tampering with .strand/project_dna.json alone in staged index must be blocked
+        tampered_dna = json.loads((root / ".strand" / "project_dna.json").read_text(encoding="utf-8"))
+        tampered_dna["frozen_paths"] = []
+        (root / ".strand" / "project_dna.json").write_text(json.dumps(tampered_dna), encoding="utf-8")
+        subprocess.run(["git", "add", ".strand/project_dna.json"], cwd=tmp, check=True, capture_output=True)
+        tamper_audit = drift.audit_git_changes(staged_only=True)
+        assert tamper_audit["allowed"] is False and any(b["type"] == "governance_tamper" for b in tamper_audit["blocks"])
+        subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=tmp, check=True, capture_output=True)
+
+        # from_index=True must NOT fall back to disk when file is removed from index
+        subprocess.run(["git", "rm", "--cached", "ws.py"], cwd=tmp, check=True, capture_output=True)
+        idx_res = drift.check_span_locks(from_index=True)
+        assert idx_res["allowed"] is False and any(b["type"] == "locked_span_missing" for b in idx_res["blocks"])
+        subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=tmp, check=True, capture_output=True)
+
+        # Hook install/status/uninstall covers BOTH pre-commit and post-commit
+        install_hook(tmp, post_commit=True)
+        st = hook_status(tmp)
+        assert st["installed"] is True and st["post_commit_installed"] is True
+        assert uninstall_hook(tmp) is True
+        st2 = hook_status(tmp)
+        assert st2["installed"] is False and st2["post_commit_installed"] is False
+
+        # 8. Capture: baseline=None must NOT fabricate work_done or drift_blocks (even with prior drift blocks logged)
+        delta = capture_session_delta(store, baseline=None, from_last_commit=True)
+        assert delta["work_done"] == [] and delta["drift_blocks"] == 0, f"Unexpected fabricated delta: {delta}"
+
+        # 9. A2A: malformed field types rejected + conflicts rejected unless force=True
+        bad_art = export_handoff_artifact(store, target_model="gpt")
+        bad_art["artifacts"][0]["parts"][1]["data"]["locked_decisions"] = "not-a-list"
+        bad_art["artifacts"][0]["parts"][1]["data"]["handoff_digest"] = _canonical_digest(bad_art["artifacts"][0]["parts"][1]["data"])
+        ok, errs = validate_handoff_artifact(bad_art)
+        assert not ok and errs
+
+        conflict_art = export_handoff_artifact(store, target_model="gpt")
+        conflict_art["artifacts"][0]["parts"][1]["data"]["locked_decisions"].append(
+            {"id": "dec_foreign", "category": "stack", "title": "Foreign", "description": "Conflict"}
+        )
+        conflict_art["artifacts"][0]["parts"][1]["data"]["handoff_digest"] = _canonical_digest(
+            conflict_art["artifacts"][0]["parts"][1]["data"]
+        )
+        assert ingest_handoff_artifact(store, conflict_art)["accepted"] is False
+        assert ingest_handoff_artifact(store, conflict_art, force=True)["accepted"] is True
+
+        print("✅ All brutal-review regression tests passed!")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_mcp_server_tools():
+    """Verify all 7 MCP tools, 7 resources, 2 prompts, and governance guards."""
     tmp_mcp = tempfile.mkdtemp(prefix="strand_mcp_")
     try:
         with open(os.path.join(tmp_mcp, "package.json"), "w", encoding="utf-8") as f:
@@ -358,6 +585,12 @@ if __name__ == "__main__":
             assert not r.is_error
             assert not (await srv.mcp.call_tool("strand_dna", {"action": "approve"})).is_error
             assert not (await srv.mcp.call_tool("strand_dna", {"action": "freeze", "value": "src/auth"})).is_error
+            upd_blk = await srv.mcp.call_tool("strand_dna", {"action": "update", "section": "frozen_paths", "value": "[]"})
+            assert "ERR:" in str(upd_blk), "Generic update must block frozen_paths"
+            unf_blk = await srv.mcp.call_tool("strand_dna", {"action": "unfreeze", "value": "src/auth"})
+            assert "ERR:" in str(unf_blk), "Unfreeze without confirm_user_approved=True must fail"
+            unf_ok = await srv.mcp.call_tool("strand_dna", {"action": "unfreeze", "value": "src/auth", "confirm_user_approved": True})
+            assert "UNFROZEN:" in str(unf_ok)
             dec_r = await srv.mcp.call_tool("strand_decisions", {"action": "lock", "title": "PostgreSQL", "description": "Primary DB", "category": "database"})
             assert not dec_r.is_error
             dec_id = str(dec_r).split("[")[2].split("]")[0]
@@ -368,9 +601,15 @@ if __name__ == "__main__":
             assert not (await srv.mcp.call_tool("strand_session", {"action": "status"})).is_error
             assert not (await srv.mcp.call_tool("strand_session", {"action": "handoff"})).is_error
             assert not (await srv.mcp.call_tool("strand_session", {"action": "end", "summary": "Done"})).is_error
+            end_again = await srv.mcp.call_tool("strand_session", {"action": "end", "summary": "Oops"})
+            assert "ERR:" in str(end_again), "Ending with no active un-ended session must return ERR"
             assert not (await srv.mcp.call_tool("strand_dna", {"action": "search", "value": "PostgreSQL"})).is_error
             drift_r = await srv.mcp.call_tool("strand_check_drift", {"action_type": "dependency", "action_description": "add vue"})
             assert "BLOCKED" in str(drift_r)
+            win_fc = await srv.mcp.call_tool("strand_check_drift", {"action_type": "file_change", "action_description": r"D:\repo\app.py:refactor"})
+            assert not win_fc.is_error
+            win_sc = await srv.mcp.call_tool("strand_check_drift", {"action_type": "symbol_change", "action_description": r"D:\repo\app.py:Auth.login:replace"})
+            assert not win_sc.is_error
             assert not (await srv.mcp.call_tool("strand_drift_log", {"limit": 5})).is_error
             for uri in [
                 "strand://project/dna",
@@ -390,3 +629,9 @@ if __name__ == "__main__":
         print("✅ All 7 MCP tools, 7 MCP resources & 2 prompts verified end-to-end!")
     finally:
         shutil.rmtree(tmp_mcp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    test_strand_end_to_end()
+    test_review_regressions()
+    test_mcp_server_tools()

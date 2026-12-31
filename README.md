@@ -27,7 +27,7 @@
 - **Clean, Zero-Bloat Local Storage:** Stores everything inside `.strand/` as compact JSON + auto-synced `.strand/STRAND.md` using only Python stdlib + `mcp>=2.0.0`, atomic `os.replace()` writes, and cross-process `.strand.lock` file locking.
 - **Dependency-Gated Task Planning:** Milestones and tasks support validated `depends_on` DAGs with cycle detection and prerequisite completion gating.
 - **Function/Span Locking + Symbol-Change Gate:** Python `ast` + JS/TS lexer span hashing, plus a `symbol_change` gate with caller blast-radius checks for LSP-backed symbol tools.
-- **A2A-Compatible Handoff Envelopes:** Exports and validates structured `strand.a2a.handoff/v1` `AgentCard` + `Task`/`Artifact` bundles (`TextPart` + `DataPart` with integrity digest).
+- **A2A-Compatible Handoff Envelopes:** Exports and validates structured `strand.a2a.handoff/v1` `AgentCard` + `Task`/`Artifact` bundles (`TextPart` + `DataPart` with unkeyed SHA-256 integrity digest; detects edits/corruption, not cryptographic signing).
 - **Offline Synonym Search & Global Rules:** Weighted keyword/synonym search across decisions, tasks, stack, guidelines, and sessions, plus optional cross-project rules in `~/.strand/global_dna.json`.
 
 ---
@@ -135,7 +135,7 @@ RULES: Work from NEXT | Respect LOCKS | `strand_check_drift` before arch/dep/git
 |---|---|
 | `strand_setup` | Initialize (`auto_rules=True`, `git_hook=True`) or `rescan` |
 | `strand_session` | `start`, `end` (auto-captures delta when fields omitted), `handoff` (`summary="a2a"` for A2A JSON), `ingest_handoff`, or `status` |
-| `strand_dna` | `get` (`full=True` for full JSON), `approve`, `update`, `add_guideline`, `add_constraint`, `freeze`/`unfreeze` (paths & `file:symbol` spans), `global_rule`, `search` |
+| `strand_dna` | `get` (`full=True` for full JSON), `approve`, `update`, `add_guideline`, `add_constraint`, `freeze`/`unfreeze` (paths & `file:symbol` spans; `unfreeze` requires `confirm_user_approved=True`), `global_rule`, `search` |
 | `strand_decisions` | `lock`, `unlock` (`confirm_user_approved=True`), or `list` |
 | `strand_progress` | `report`, `add_milestone`, `add_task` (`depends_on`), or `update_task` |
 | `strand_check_drift` | `file_change`, `dependency`, `architecture`, `symbol_change`, `git_audit`, or `general` |

@@ -97,6 +97,20 @@ def _compact_json(data: dict) -> str:
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
 
 
+def _split_colon_fields(raw: str, maxsplit: int = -1) -> list:
+    """Split ':' fields while keeping Windows drive letters (e.g. D:\\repo\\a.py) intact."""
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        rest = raw[2:].split(":", maxsplit) if maxsplit >= 0 else raw[2:].split(":")
+        return [raw[:2] + rest[0]] + rest[1:]
+    return raw.split(":", maxsplit) if maxsplit >= 0 else raw.split(":")
+
+
+def _has_span_colon(raw: str) -> bool:
+    """Return True if raw contains a ':' beyond any Windows drive-letter prefix."""
+    tail = raw[2:] if (len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":") else raw
+    return ":" in tail
+
+
 @mcp.tool()
 def strand_setup(
     project_name: str = "",
@@ -153,7 +167,7 @@ def strand_session(
     work_done: str = "",
     files_modified: str = "",
 ) -> str:
-    """Manage sessions: action=start|end|handoff|status. Comma-separated work_done/files_modified."""
+    """Manage sessions: action=start|end|handoff|ingest_handoff|status. Comma-separated work_done/files_modified."""
     if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
@@ -184,10 +198,14 @@ def strand_session(
 
     if action == "end":
         if not session_id:
-            last = _c.onboarding.get_last_session()
-            if not last:
-                return "ERR: No active session. Pass session_id from action='start'."
-            session_id = last["id"]
+            sess_list = _c.store.read_sessions().get("sessions", [])
+            active = [
+                s for s in sess_list
+                if s.get("ended_at") is None and s.get("model") != "git-post-commit"
+            ]
+            if not active:
+                return "ERR: No active un-ended session. Pass session_id from action='start'."
+            session_id = active[-1]["id"]
         try:
             work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
             files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
@@ -245,8 +263,9 @@ def strand_dna(
     section: str = "",
     value: str = "",
     full: bool = False,
+    confirm_user_approved: bool = False,
 ) -> str:
-    """Manage DNA: action=get|approve|update|add_guideline|add_constraint|freeze|unfreeze|search."""
+    """Manage DNA: action=get|approve|update|add_guideline|add_constraint|freeze|unfreeze|global_rule|search. unfreeze requires confirm_user_approved=True."""
     if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
@@ -273,8 +292,11 @@ def strand_dna(
             else:
                 current[part] = {}
                 current = current[part]
-        _c.dna.update_dna(updates)
-        return f"OK updated {section}."
+        try:
+            _c.dna.update_dna(updates)
+            return f"OK updated {section}."
+        except ValueError as e:
+            return f"ERR: {e}"
 
     if action == "add_guideline":
         if not value:
@@ -292,7 +314,7 @@ def strand_dna(
         if not value:
             return "ERR: Provide file/folder path or 'file.py:func' span in 'value'."
         try:
-            if ":" in value and not (len(value) > 1 and value[1] == ":"):
+            if _has_span_colon(value):
                 entry = _c.dna.lock_span(value)
                 return f"LOCKED_SPAN: {entry['path']}:{entry['symbol']} ({entry['sha256'][:12]})"
             _c.dna.freeze_path(value)
@@ -303,11 +325,23 @@ def strand_dna(
     if action == "unfreeze":
         if not value:
             return "ERR: Provide file/folder path or 'file.py:func' span in 'value'."
+        if not confirm_user_approved:
+            return "ERR: Unfreezing requires explicit user approval (set confirm_user_approved=True)."
         try:
-            if ":" in value and not (len(value) > 1 and value[1] == ":"):
+            if _has_span_colon(value):
                 _c.dna.unlock_span(value)
+                _c.drift._log_drift_event(
+                    "span_unlock",
+                    {"allowed": True, "filepath": value, "warnings": [{"type": "span_unlock", "message": f"Unlocked span '{value}' with user approval."}]},
+                    "warning",
+                )
                 return f"UNLOCKED_SPAN: {value}"
             _c.dna.unfreeze_path(value)
+            _c.drift._log_drift_event(
+                "path_unfreeze",
+                {"allowed": True, "filepath": value, "warnings": [{"type": "path_unfreeze", "message": f"Unfroze path '{value}' with user approval."}]},
+                "warning",
+            )
             return f"UNFROZEN: {value}"
         except ValueError as e:
             return f"ERR: {e}"
@@ -362,6 +396,11 @@ def strand_decisions(
             return "ERR: Unlocking requires explicit user approval (set confirm_user_approved=True)."
         try:
             dec = _c.decisions.unlock_decision(decision_id)
+            _c.drift._log_drift_event(
+                "decision_unlock",
+                {"allowed": True, "warnings": [{"type": "decision_unlock", "message": f"Unlocked decision '{dec['id']}' ({dec['title']}) with user approval."}]},
+                "warning",
+            )
             return f"UNLOCKED [{dec['id']}] {dec['title']}"
         except ValueError as e:
             return f"ERR: {e}"
@@ -417,7 +456,7 @@ def strand_progress(
             deps = [d.strip() for d in depends_on.split(",") if d.strip()] if depends_on else None
             task = _c.progress.add_task(milestone_id, title, notes, depends_on=deps)
             return f"OK task [{task['id']}] {task['title']}"
-        except ValueError as e:
+        except (ValueError, TypeError) as e:
             return f"ERR: {e}"
 
     if action == "update_task":
@@ -432,7 +471,7 @@ def strand_progress(
             )
             prog = _c.progress.get_progress()
             return f"OK [{task['id']}] {task['title']}->{status} | {prog['overall_progress']:.1f}%"
-        except ValueError as e:
+        except (ValueError, TypeError) as e:
             return f"ERR: {e}"
 
     return "ERR: action must be report|add_milestone|add_task|update_task"
@@ -443,7 +482,7 @@ def strand_check_drift(
     action_description: str = "",
     action_type: str = "general",
 ) -> str:
-    """Check drift before/after edits: action_type=file_change|dependency|architecture|git_audit|general."""
+    """Check drift before/after edits: action_type=file_change|dependency|architecture|symbol_change|git_audit|general."""
     if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
@@ -461,35 +500,36 @@ def strand_check_drift(
     elif action_type == "architecture":
         result = _c.drift.check_architecture_change("modification", action_description)
     elif action_type == "symbol_change":
+        parsed = None
         try:
-            spec = json.loads(action_description)
+            candidate = json.loads(action_description)
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except (json.JSONDecodeError, TypeError, ValueError):
+            parsed = None
+        if parsed is not None:
+            if "filepath" not in parsed or "name_path" not in parsed:
+                return "ERR: JSON symbol_change requires 'filepath' and 'name_path'."
             result = _c.drift.check_symbol_change(
-                filepath=spec["filepath"],
-                name_path=spec["name_path"],
-                operation=spec.get("operation", "replace"),
-                referencing_paths=spec.get("referencing_paths"),
-                intent=spec.get("intent", ""),
+                filepath=str(parsed["filepath"]),
+                name_path=str(parsed["name_path"]),
+                operation=str(parsed.get("operation", "replace")),
+                referencing_paths=parsed.get("referencing_paths"),
+                intent=str(parsed.get("intent", "")),
             )
-        except (json.JSONDecodeError, KeyError, TypeError):
-            parts = [p.strip() for p in action_description.split(":")]
-            if len(parts) < 2:
+        else:
+            parts = [p.strip() for p in _split_colon_fields(action_description)]
+            if len(parts) < 2 or not parts[0] or not parts[1]:
                 return "ERR: Pass JSON {filepath,name_path,operation,referencing_paths} or 'file:symbol[:op]'."
             result = _c.drift.check_symbol_change(
                 filepath=parts[0],
                 name_path=parts[1],
-                operation=parts[2] if len(parts) > 2 else "replace",
+                operation=parts[2] if len(parts) > 2 and parts[2] else "replace",
             )
     elif action_type == "file_change":
-        # Preserve Windows drive-letter colons (e.g. 'D:\\repo\\app.py:refactor')
-        if ":" in action_description and not (
-            len(action_description) > 1
-            and action_description[1] == ":"
-            and ":" not in action_description[2:]
-        ):
-            filepath, desc = action_description.rsplit(":", maxsplit=1) if (len(action_description) > 1 and action_description[1] == ":") else action_description.split(":", maxsplit=1)
-            filepath, desc = filepath.strip(), desc.strip()
-        else:
-            filepath, desc = action_description.strip(), ""
+        parts = _split_colon_fields(action_description, maxsplit=1)
+        filepath = parts[0].strip()
+        desc = parts[1].strip() if len(parts) > 1 else ""
         result = _c.drift.check_file_change(filepath, desc)
     else:
         result = _c.drift.check_file_change("general", action_description)

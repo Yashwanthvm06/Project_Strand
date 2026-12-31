@@ -69,19 +69,26 @@ class ProgressTracker:
         description: Optional[str] = None,
         status: Optional[str] = None,
     ) -> dict:
-        """Update a milestone's fields."""
+        """Update a milestone's fields (validating status before mutating)."""
+        if status is not None and status not in self.MILESTONE_STATUSES:
+            raise ValueError(f"Invalid status. Use: {self.MILESTONE_STATUSES}")
+
         def _mut(data: dict) -> dict:
             for ms in data["milestones"]:
                 if ms["id"] == milestone_id:
+                    if status is not None:
+                        tasks = ms["tasks"]
+                        if status == "completed" and any(t["status"] != "completed" for t in tasks):
+                            raise ValueError("Cannot mark milestone completed while tasks remain unfinished.")
+                        if status == "not_started" and any(t["status"] in ("in_progress", "completed") for t in tasks):
+                            raise ValueError("Cannot reset milestone to 'not_started' while tasks are active or completed.")
+                        if status == "in_progress" and tasks and all(t["status"] == "completed" for t in tasks):
+                            raise ValueError("Cannot mark milestone 'in_progress' when all tasks are completed.")
                     if title is not None:
                         ms["title"] = title
                     if description is not None:
                         ms["description"] = description
                     if status is not None:
-                        if status not in self.MILESTONE_STATUSES:
-                            raise ValueError(f"Invalid status. Use: {self.MILESTONE_STATUSES}")
-                        if status == "completed" and any(t["status"] != "completed" for t in ms["tasks"]):
-                            raise ValueError("Cannot mark milestone completed while tasks remain unfinished.")
                         ms["status"] = status
                         ms["completed_at"] = datetime.now().isoformat() if status == "completed" else None
                     self._recalculate_progress(data)
@@ -91,14 +98,14 @@ class ProgressTracker:
         return self.store.update_progress(_mut)
 
     def remove_milestone(self, milestone_id: str, cascade: bool = False) -> dict:
-        """Remove a milestone and its tasks, enforcing referential integrity."""
+        """Remove a milestone and its tasks, enforcing referential integrity before mutating."""
         def _mut(data: dict) -> dict:
             target = next((ms for ms in data["milestones"] if ms["id"] == milestone_id), None)
             if target is None:
                 raise ValueError(f"Milestone not found: {milestone_id}")
             removed_ids = {t["id"] for t in target["tasks"]}
-            data["milestones"] = [ms for ms in data["milestones"] if ms["id"] != milestone_id]
             self._handle_removed_dependencies(data, removed_ids, cascade)
+            data["milestones"] = [ms for ms in data["milestones"] if ms["id"] != milestone_id]
             self._recalculate_progress(data)
             return {"removed": milestone_id}
 
@@ -191,6 +198,8 @@ class ProgressTracker:
                         f"Cannot reopen '{task_id}' while downstream tasks are active/completed: {', '.join(active_dependents)}"
                     )
                 target_task["completed_at"] = None
+                if not completed_by:
+                    target_task["completed_by"] = None
 
             target_task["status"] = status
             if completed_by:
@@ -209,14 +218,17 @@ class ProgressTracker:
         return self.store.update_progress(_mut)
 
     def remove_task(self, task_id: str, cascade: bool = False) -> dict:
-        """Remove a task from its milestone, checking downstream references."""
+        """Remove a task from its milestone, checking downstream references before mutating."""
         def _mut(data: dict) -> dict:
             for ms in data["milestones"]:
-                original_len = len(ms["tasks"])
-                ms["tasks"] = [t for t in ms["tasks"] if t["id"] != task_id]
-                if len(ms["tasks"]) < original_len:
+                if any(t["id"] == task_id for t in ms["tasks"]):
                     self._handle_removed_dependencies(data, {task_id}, cascade)
-                    self._update_milestone_status(ms)
+                    ms["tasks"] = [t for t in ms["tasks"] if t["id"] != task_id]
+                    if not ms["tasks"]:
+                        ms["status"] = "not_started"
+                        ms["completed_at"] = None
+                    else:
+                        self._update_milestone_status(ms)
                     self._recalculate_progress(data)
                     return {"removed": task_id}
             raise ValueError(f"Task not found: {task_id}")
@@ -238,6 +250,7 @@ class ProgressTracker:
     def get_progress_report(self, compact: bool = False) -> str:
         """Generate a human-readable progress report with task IDs and next task."""
         data = self.store.read_progress()
+        self._validate_dag(data)
         pct = data.get("overall_progress", 0)
         lines = [f"## 📊 PROGRESS: {pct:.1f}%"]
 
@@ -336,25 +349,32 @@ class ProgressTracker:
                     raise ValueError(f"Task '{tid}' depends on missing task '{dep}'")
 
         state: Dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=visited
-        stack: List[str] = []
-
-        def _dfs(node_id: str) -> None:
-            state[node_id] = 1
-            stack.append(node_id)
-            for dep in task_by_id[node_id].get("depends_on", []):
+        for start in task_by_id:
+            if state.get(start, 0) != 0:
+                continue
+            path: List[str] = [start]
+            path_idx: Dict[str, int] = {start: 0}
+            state[start] = 1
+            frames = [(start, iter(task_by_id[start].get("depends_on", [])))]
+            while frames:
+                node_id, dep_iter = frames[-1]
+                try:
+                    dep = next(dep_iter)
+                except StopIteration:
+                    frames.pop()
+                    path.pop()
+                    path_idx.pop(node_id, None)
+                    state[node_id] = 2
+                    continue
                 dep_state = state.get(dep, 0)
                 if dep_state == 1:
-                    cycle_start = stack.index(dep)
-                    cycle = stack[cycle_start:] + [dep]
+                    cycle = path[path_idx[dep] :] + [dep]
                     raise ValueError(f"Dependency cycle detected: {' -> '.join(cycle)}")
                 if dep_state == 0:
-                    _dfs(dep)
-            stack.pop()
-            state[node_id] = 2
-
-        for tid in task_by_id:
-            if state.get(tid, 0) == 0:
-                _dfs(tid)
+                    state[dep] = 1
+                    path_idx[dep] = len(path)
+                    path.append(dep)
+                    frames.append((dep, iter(task_by_id[dep].get("depends_on", []))))
 
         return task_by_id
 

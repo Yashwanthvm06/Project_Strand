@@ -8,13 +8,18 @@ from datetime import datetime
 import hashlib
 import heapq
 import json
+import os
 from pathlib import Path
-import re
+import posixpath
+import tempfile
 from typing import Iterator, Optional, Tuple
 
 from .ports import StrandStorePort
 from .scanner import ProjectScanner
 from .span_extractor import extract_span_text
+
+
+_PROTECTED_DNA_KEYS = frozenset({"frozen_paths", "locked_spans", "approved_by_user", "approved_at"})
 
 
 class DNAGenerator:
@@ -49,46 +54,51 @@ class DNAGenerator:
         """
         scan_result = self.scanner.scan()
 
-        dna = self.store.read_dna()
-        dna["project_name"] = (
-            project_name
-            or scan_result.get("_project_name_hint", "")
-            or self.store.project_root.name
-        )
-        dna["created_at"] = datetime.now().isoformat()
-        dna["last_updated"] = datetime.now().isoformat()
-        dna["problem_statement"] = problem
-        dna["proposed_solution"] = solution
-        dna["tech_stack"] = {
-            "languages": scan_result["languages"],
-            "frameworks": scan_result["frameworks"],
-            "databases": scan_result["databases"],
-            "tools": scan_result["tools"],
-            "package_managers": scan_result["package_managers"],
-            "dependencies": scan_result["dependencies"],
-        }
-        dna["architecture"] = {
-            "pattern": "",
-            "description": "",
-            "key_files": scan_result["key_files"],
-            "directory_structure": scan_result["directory_structure"],
-        }
-        dna["entry_points"] = scan_result.get("entry_points", [])
+        def _mut(dna: dict) -> None:
+            dna["project_name"] = (
+                project_name
+                or scan_result.get("_project_name_hint", "")
+                or self.store.project_root.name
+            )
+            dna["created_at"] = datetime.now().isoformat()
+            dna["last_updated"] = datetime.now().isoformat()
+            dna["problem_statement"] = problem
+            dna["proposed_solution"] = solution
+            dna["tech_stack"] = {
+                "languages": scan_result["languages"],
+                "frameworks": scan_result["frameworks"],
+                "databases": scan_result["databases"],
+                "tools": scan_result["tools"],
+                "package_managers": scan_result["package_managers"],
+                "dependencies": scan_result["dependencies"],
+            }
+            dna["architecture"] = {
+                "pattern": "",
+                "description": "",
+                "key_files": scan_result["key_files"],
+                "directory_structure": scan_result["directory_structure"],
+            }
+            dna["entry_points"] = scan_result.get("entry_points", [])
 
-        self.store.write_dna(dna)
-        return dna
+        return self.store.update_dna(_mut)
 
     def update_dna(self, updates: dict) -> dict:
         """
         Update specific fields in the DNA.
 
-        Args:
-            updates: Dictionary of updates (supports nested paths).
+        Protected governance fields (frozen_paths, locked_spans,
+        approved_by_user, approved_at) must use their dedicated methods.
         """
-        dna = self.store.read_dna()
-        self._deep_update(dna, updates)
-        self.store.write_dna(dna)
-        return dna
+        for protected in _PROTECTED_DNA_KEYS:
+            if protected in updates:
+                raise ValueError(
+                    f"Protected DNA field '{protected}' cannot be modified via generic update."
+                )
+
+        def _mut(dna: dict) -> None:
+            self._deep_update(dna, updates)
+
+        return self.store.update_dna(_mut)
 
     def get_dna(self) -> dict:
         """Get the current project DNA."""
@@ -133,19 +143,19 @@ class DNAGenerator:
 
     def approve_dna(self) -> dict:
         """Mark the DNA as approved by the user. This locks the baseline."""
-        dna = self.store.read_dna()
-        dna["approved_by_user"] = True
-        dna["approved_at"] = datetime.now().isoformat()
-        self.store.write_dna(dna)
-        return dna
+        def _mut(dna: dict) -> None:
+            dna["approved_by_user"] = True
+            dna["approved_at"] = datetime.now().isoformat()
+
+        return self.store.update_dna(_mut)
 
     def unapprove_dna(self) -> dict:
         """Remove user approval (for re-editing)."""
-        dna = self.store.read_dna()
-        dna["approved_by_user"] = False
-        dna["approved_at"] = None
-        self.store.write_dna(dna)
-        return dna
+        def _mut(dna: dict) -> None:
+            dna["approved_by_user"] = False
+            dna["approved_at"] = None
+
+        return self.store.update_dna(_mut)
 
     def rescan(self) -> dict:
         """
@@ -153,20 +163,18 @@ class DNAGenerator:
         Preserves problem statement, solution, and user-entered data.
         """
         scan_result = self.scanner.scan()
-        dna = self.store.read_dna()
 
-        # Update only auto-detected fields
-        dna["tech_stack"]["languages"] = scan_result["languages"]
-        dna["tech_stack"]["frameworks"] = scan_result["frameworks"]
-        dna["tech_stack"]["databases"] = scan_result["databases"]
-        dna["tech_stack"]["tools"] = scan_result["tools"]
-        dna["tech_stack"]["package_managers"] = scan_result["package_managers"]
-        dna["tech_stack"]["dependencies"] = scan_result["dependencies"]
-        dna["architecture"]["key_files"] = scan_result["key_files"]
-        dna["architecture"]["directory_structure"] = scan_result["directory_structure"]
+        def _mut(dna: dict) -> None:
+            dna["tech_stack"]["languages"] = scan_result["languages"]
+            dna["tech_stack"]["frameworks"] = scan_result["frameworks"]
+            dna["tech_stack"]["databases"] = scan_result["databases"]
+            dna["tech_stack"]["tools"] = scan_result["tools"]
+            dna["tech_stack"]["package_managers"] = scan_result["package_managers"]
+            dna["tech_stack"]["dependencies"] = scan_result["dependencies"]
+            dna["architecture"]["key_files"] = scan_result["key_files"]
+            dna["architecture"]["directory_structure"] = scan_result["directory_structure"]
 
-        self.store.write_dna(dna)
-        return dna
+        return self.store.update_dna(_mut)
 
     def set_problem(self, problem: str) -> dict:
         """Set or update the problem statement."""
@@ -187,19 +195,21 @@ class DNAGenerator:
 
     def add_guideline(self, guideline: str) -> dict:
         """Add a project guideline."""
-        dna = self.store.read_dna()
-        if guideline not in dna.get("guidelines", []):
-            dna.setdefault("guidelines", []).append(guideline)
-            self.store.write_dna(dna)
-        return dna
+        def _mut(dna: dict) -> None:
+            guidelines = dna.setdefault("guidelines", [])
+            if guideline not in guidelines:
+                guidelines.append(guideline)
+
+        return self.store.update_dna(_mut)
 
     def add_constraint(self, constraint: str) -> dict:
         """Add a project constraint."""
-        dna = self.store.read_dna()
-        if constraint not in dna.get("constraints", []):
-            dna.setdefault("constraints", []).append(constraint)
-            self.store.write_dna(dna)
-        return dna
+        def _mut(dna: dict) -> None:
+            constraints = dna.setdefault("constraints", [])
+            if constraint not in constraints:
+                constraints.append(constraint)
+
+        return self.store.update_dna(_mut)
 
     def set_phase(self, phase: str) -> dict:
         """Set the current project phase."""
@@ -207,37 +217,46 @@ class DNAGenerator:
 
     def _validate_rel_path(self, path: str) -> str:
         """Validate and normalize a relative path inside project_root."""
-        norm = path.replace("\\", "/").strip()
+        raw = path.replace("\\", "/").strip()
         if (
-            not norm
-            or "\x00" in norm
-            or norm.startswith("/")
-            or ".." in norm.split("/")
-            or Path(norm).is_absolute()
-            or (len(norm) > 1 and norm[1] == ":")
+            not raw
+            or "\x00" in raw
+            or raw.startswith("/")
+            or ".." in raw.split("/")
+            or Path(raw).is_absolute()
+            or (len(raw) > 1 and raw[1] == ":")
         ):
+            raise ValueError("Invalid path for freeze_path")
+        norm = posixpath.normpath(raw)
+        if not norm or norm in (".", "..") or norm.startswith("/") or ".." in norm.split("/"):
             raise ValueError("Invalid path for freeze_path")
         return norm
 
     def freeze_path(self, path: str) -> dict:
         """Freeze a relative file or folder path inside project_root."""
         norm = self._validate_rel_path(path)
-        dna = self.store.read_dna()
-        frozen = dna.setdefault("frozen_paths", [])
-        if norm not in frozen:
-            frozen.append(norm)
-            self.store.write_dna(dna)
-        return dna
+        cmp_norm = norm.lower() if os.name == "nt" else norm
+
+        def _mut(dna: dict) -> None:
+            frozen = dna.setdefault("frozen_paths", [])
+            existing = {p.lower() if os.name == "nt" else p for p in frozen}
+            if cmp_norm not in existing:
+                frozen.append(norm)
+
+        return self.store.update_dna(_mut)
 
     def unfreeze_path(self, path: str) -> dict:
         """Unfreeze a previously frozen file or folder path."""
-        dna = self.store.read_dna()
-        norm = path.replace("\\", "/").strip()
-        frozen = dna.get("frozen_paths", [])
-        if norm in frozen:
-            dna["frozen_paths"] = [p for p in frozen if p != norm]
-            self.store.write_dna(dna)
-        return dna
+        norm = self._validate_rel_path(path)
+        cmp_norm = norm.lower() if os.name == "nt" else norm
+
+        def _mut(dna: dict) -> None:
+            frozen = dna.get("frozen_paths", [])
+            dna["frozen_paths"] = [
+                p for p in frozen if (p.lower() if os.name == "nt" else p) != cmp_norm
+            ]
+
+        return self.store.update_dna(_mut)
 
     def _iter_searchable_items(self) -> Iterator[Tuple[str, str]]:
         """Stream searchable records without materializing all items in RAM."""
@@ -275,7 +294,7 @@ class DNAGenerator:
     }
 
     def add_global_rule(self, rule: str) -> list:
-        """Save a cross-project personal rule into ~/.strand/global_dna.json."""
+        """Atomically save a cross-project personal rule into ~/.strand/global_dna.json."""
         rule = rule.strip()
         if not rule:
             raise ValueError("Global rule cannot be empty")
@@ -286,14 +305,28 @@ class DNAGenerator:
         if gfile.exists():
             try:
                 with open(gfile, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and isinstance(loaded.get("rules"), list):
+                    data = {"rules": [r for r in loaded["rules"] if isinstance(r, str) and r.strip()]}
             except (IOError, json.JSONDecodeError):
                 data = {"rules": []}
-        rules = data.setdefault("rules", [])
+        rules = data["rules"]
         if rule not in rules:
             rules.append(rule)
-            with open(gfile, "w", encoding="utf-8") as f:
-                json.dump(data, f, separators=(",", ":"), ensure_ascii=False)
+            payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+            fd, tmp_path = tempfile.mkstemp(prefix=".global_dna_", suffix=".tmp", dir=str(gdir))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, gfile)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
         return rules
 
     def _extract_span_text(
@@ -331,7 +364,12 @@ class DNAGenerator:
             snippet = symbol_body.rstrip()
             used_resolver = resolver or "serena_lsp"
         else:
-            target = self.store.project_root / rel_path
+            root_resolved = self.store.project_root.resolve()
+            target = (root_resolved / rel_path).resolve()
+            try:
+                target.relative_to(root_resolved)
+            except ValueError:
+                raise ValueError(f"Path escapes project root: {rel_path}")
             if not target.is_file():
                 raise ValueError(f"File not found: {rel_path}")
             snippet = self._extract_span_text(target, symbol)
@@ -350,9 +388,14 @@ class DNAGenerator:
         if symbol_kind:
             entry["symbol_kind"] = symbol_kind
 
+        cmp_path = rel_path.lower() if os.name == "nt" else rel_path
+
         def _mut(dna: dict) -> None:
             spans = dna.setdefault("locked_spans", [])
-            spans[:] = [s for s in spans if not (s["path"] == rel_path and s["symbol"] == symbol)]
+            spans[:] = [
+                s for s in spans
+                if not ((s["path"].lower() if os.name == "nt" else s["path"]) == cmp_path and s["symbol"] == symbol)
+            ]
             spans.append(entry)
 
         self.store.update_dna(_mut)
@@ -363,14 +406,16 @@ class DNAGenerator:
         if ":" not in spec:
             raise ValueError("Span spec must be 'filepath:symbol'")
         rel_path, symbol = (p.strip() for p in spec.rsplit(":", 1))
-        rel_path = rel_path.replace("\\", "/")
-        dna = self.store.read_dna()
-        dna["locked_spans"] = [
-            s for s in dna.get("locked_spans", [])
-            if not (s["path"] == rel_path and s["symbol"] == symbol)
-        ]
-        self.store.write_dna(dna)
-        return dna
+        rel_path = self._validate_rel_path(rel_path)
+        cmp_path = rel_path.lower() if os.name == "nt" else rel_path
+
+        def _mut(dna: dict) -> None:
+            dna["locked_spans"] = [
+                s for s in dna.get("locked_spans", [])
+                if not ((s["path"].lower() if os.name == "nt" else s["path"]) == cmp_path and s["symbol"] == symbol)
+            ]
+
+        return self.store.update_dna(_mut)
 
     def write_client_rules(self) -> list:
         """Append a 2-line Strand onboarding rule to CLAUDE.md and .cursorrules if missing."""

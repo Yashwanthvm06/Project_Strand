@@ -28,6 +28,8 @@ def _resolve_hooks_dir(project_root: Path) -> Path:
         cwd=str(project_root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=5,
     )
     if proc.returncode != 0:
@@ -105,29 +107,42 @@ def run_capture(project_root: str) -> int:
 
 
 def uninstall(project_root: str) -> bool:
-    """Remove the Strand-managed pre-commit hook if present."""
+    """Remove Strand-managed pre-commit and post-commit hooks if present."""
     root = Path(project_root).resolve()
-    hook_path = _resolve_hooks_dir(root) / "pre-commit"
-    if not hook_path.exists():
-        return False
-    content = hook_path.read_text(encoding="utf-8", errors="replace")
-    if HOOK_MARKER not in content:
-        return False
-    hook_path.unlink()
-    return True
+    hooks_dir = _resolve_hooks_dir(root)
+    removed = False
+    for name in ("pre-commit", "post-commit"):
+        hook_path = hooks_dir / name
+        if not hook_path.exists():
+            continue
+        content = hook_path.read_text(encoding="utf-8", errors="replace")
+        if HOOK_MARKER in content:
+            hook_path.unlink()
+            removed = True
+    return removed
 
 
 def status(project_root: str) -> dict:
     """Return hook installation status for a project."""
     root = Path(project_root).resolve()
     try:
-        hook_path = _resolve_hooks_dir(root) / "pre-commit"
+        hooks_dir = _resolve_hooks_dir(root)
+        hook_path = hooks_dir / "pre-commit"
+        pc_path = hooks_dir / "post-commit"
     except RuntimeError:
-        return {"is_git_repo": False, "installed": False}
+        return {"is_git_repo": False, "installed": False, "post_commit_installed": False}
     installed = hook_path.exists() and HOOK_MARKER in hook_path.read_text(
         encoding="utf-8", errors="replace"
     )
-    return {"is_git_repo": True, "installed": installed, "hook_path": str(hook_path)}
+    pc_installed = pc_path.exists() and HOOK_MARKER in pc_path.read_text(
+        encoding="utf-8", errors="replace"
+    )
+    return {
+        "is_git_repo": True,
+        "installed": installed,
+        "post_commit_installed": pc_installed,
+        "hook_path": str(hook_path),
+    }
 
 
 def run(project_root: str, strict: bool = False) -> int:

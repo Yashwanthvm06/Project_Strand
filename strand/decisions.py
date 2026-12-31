@@ -171,7 +171,26 @@ class DecisionLock:
         "with", "this", "that", "from", "into", "have", "will", "must",
         "only", "when", "what", "where", "which", "using", "used", "uses",
         "make", "keep", "your", "their", "about", "should", "never",
+        "the", "and", "for", "not", "but", "use", "are", "all", "can",
+        "had", "has", "was", "one", "our", "out", "get", "set", "run",
+        "add", "new", "old", "via", "per", "any", "its", "may", "too",
+        "non", "try", "see", "end", "how", "why", "who", "you", "now",
+        "way", "own", "two", "put", "let", "yet", "off",
     })
+
+    @staticmethod
+    def _extract_tokens(text: str, min_len: int = 3) -> set:
+        """Extract normalized word tokens, keeping 3-letter tech terms and dotted/hyphenated names."""
+        tokens = set()
+        for raw in text.lower().split():
+            cleaned = raw.strip(".,:;!?()[]{}\"'`/_")
+            if len(cleaned) >= min_len and all(c.isalnum() or c in ".-" for c in cleaned):
+                tokens.add(cleaned)
+                if "-" in cleaned or "." in cleaned:
+                    for part in cleaned.replace(".", "-").split("-"):
+                        if len(part) >= min_len and part.isalnum():
+                            tokens.add(part)
+        return tokens
 
     def check_violation(
         self,
@@ -190,27 +209,15 @@ class DecisionLock:
         """
         locked = self.list_decisions(locked_only=True)
         violations = []
-        proposed_lower = proposed_action.lower()
+        proposed_words = self._extract_tokens(proposed_action, min_len=3)
 
         for dec in locked:
-            # Build keyword set from the decision, stripping punctuation & stopwords
-            dec_text = f"{dec['title']} {dec['description']}".lower()
-            dec_keywords = set(
-                cleaned for raw in dec_text.split()
-                for cleaned in (raw.strip(".,:;!?()[]{}\"'`"),)
-                if len(cleaned) > 3 and cleaned.isalnum() and cleaned not in self._STOPWORDS
-            )
-
-            # Check for word-boundary keyword overlap (avoids substring FPs like 'rest' in 'restore')
-            proposed_words = set(
-                cleaned for raw in proposed_lower.split()
-                for cleaned in (raw.strip(".,:;!?()[]{}\"'`/_-"),)
-                if len(cleaned) > 2
-            )
-            matching_keywords = [
-                kw for kw in dec_keywords
-                if kw in proposed_words
-            ]
+            dec_text = f"{dec['title']} {dec['description']}"
+            dec_keywords = {
+                kw for kw in self._extract_tokens(dec_text, min_len=3)
+                if kw not in self._STOPWORDS
+            }
+            matching_keywords = [kw for kw in dec_keywords if kw in proposed_words]
 
             if matching_keywords:
                 violations.append({

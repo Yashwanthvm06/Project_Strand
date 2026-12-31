@@ -8,6 +8,7 @@ Implements StrandStorePort with:
 """
 
 from contextlib import contextmanager
+import errno
 import copy
 from datetime import datetime
 import json
@@ -32,6 +33,12 @@ _DIR_LOCKS: Dict[str, Tuple[threading.RLock, Dict[str, Any]]] = {}
 def _get_dir_lock(strand_dir: Path) -> Tuple[threading.RLock, Dict[str, Any]]:
     key = str(strand_dir.resolve())
     with _DIR_LOCKS_GUARD:
+        if len(_DIR_LOCKS) > 128:
+            # Prune idle locks to prevent unbounded growth across many temp dirs
+            idle = [k for k, (rl, st) in _DIR_LOCKS.items() if st["depth"] == 0 and rl.acquire(blocking=False)]
+            for k in idle:
+                rl, _ = _DIR_LOCKS.pop(k)
+                rl.release()
         entry = _DIR_LOCKS.get(key)
         if entry is None:
             entry = (threading.RLock(), {"depth": 0, "fd": None})
@@ -92,7 +99,10 @@ class StrandStore:
                     try:
                         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                         return fd
-                    except OSError:
+                    except OSError as exc:
+                        win_err = getattr(exc, "winerror", None)
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN) and win_err not in (33, 36):
+                            raise
                         if time.monotonic() >= deadline:
                             raise TimeoutError(f"Timed out waiting for Strand lock: {lock_path}")
                         time.sleep(delay + random.uniform(0, delay))
@@ -148,18 +158,19 @@ class StrandStore:
 
     def write_dna(self, data: dict) -> None:
         with self.locked():
-            data["last_updated"] = datetime.now().isoformat()
-            self._write_unlocked(self.strand_dir / self.DNA_FILE, data)
-            self.sync_markdown(dna=data)
+            snap = copy.deepcopy(data)
+            snap["last_updated"] = datetime.now().isoformat()
+            self._write_unlocked(self.strand_dir / self.DNA_FILE, snap)
+            self.sync_markdown(dna=snap)
 
     def update_dna(self, mutator: Callable[[dict], Any]) -> dict:
         with self.locked():
-            data = self._read_unlocked(self.strand_dir / self.DNA_FILE)
-            mutator(data)
-            data["last_updated"] = datetime.now().isoformat()
-            self._write_unlocked(self.strand_dir / self.DNA_FILE, data)
-            self.sync_markdown(dna=data)
-            return copy.deepcopy(data)
+            work = copy.deepcopy(self._read_unlocked(self.strand_dir / self.DNA_FILE))
+            mutator(work)
+            work["last_updated"] = datetime.now().isoformat()
+            self._write_unlocked(self.strand_dir / self.DNA_FILE, work)
+            self.sync_markdown(dna=work)
+            return copy.deepcopy(work)
 
     # ── Decisions ────────────────────────────────────────────────────
 
@@ -168,15 +179,16 @@ class StrandStore:
 
     def write_decisions(self, data: dict) -> None:
         with self.locked():
-            self._write_unlocked(self.strand_dir / self.DECISIONS_FILE, data)
-            self.sync_markdown(decisions_data=data)
+            snap = copy.deepcopy(data)
+            self._write_unlocked(self.strand_dir / self.DECISIONS_FILE, snap)
+            self.sync_markdown(decisions_data=snap)
 
     def update_decisions(self, mutator: Callable[[dict], Any]) -> Any:
         with self.locked():
-            data = self._read_unlocked(self.strand_dir / self.DECISIONS_FILE)
-            res = mutator(data)
-            self._write_unlocked(self.strand_dir / self.DECISIONS_FILE, data)
-            self.sync_markdown(decisions_data=data)
+            work = copy.deepcopy(self._read_unlocked(self.strand_dir / self.DECISIONS_FILE))
+            res = mutator(work)
+            self._write_unlocked(self.strand_dir / self.DECISIONS_FILE, work)
+            self.sync_markdown(decisions_data=work)
             return copy.deepcopy(res)
 
     # ── Progress ─────────────────────────────────────────────────────
@@ -186,15 +198,16 @@ class StrandStore:
 
     def write_progress(self, data: dict) -> None:
         with self.locked():
-            self._write_unlocked(self.strand_dir / self.PROGRESS_FILE, data)
-            self.sync_markdown(progress=data)
+            snap = copy.deepcopy(data)
+            self._write_unlocked(self.strand_dir / self.PROGRESS_FILE, snap)
+            self.sync_markdown(progress=snap)
 
     def update_progress(self, mutator: Callable[[dict], Any]) -> Any:
         with self.locked():
-            data = self._read_unlocked(self.strand_dir / self.PROGRESS_FILE)
-            res = mutator(data)
-            self._write_unlocked(self.strand_dir / self.PROGRESS_FILE, data)
-            self.sync_markdown(progress=data)
+            work = copy.deepcopy(self._read_unlocked(self.strand_dir / self.PROGRESS_FILE))
+            res = mutator(work)
+            self._write_unlocked(self.strand_dir / self.PROGRESS_FILE, work)
+            self.sync_markdown(progress=work)
             return copy.deepcopy(res)
 
     # ── Sessions ─────────────────────────────────────────────────────
@@ -204,13 +217,13 @@ class StrandStore:
 
     def write_sessions(self, data: dict) -> None:
         with self.locked():
-            self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, data)
+            self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, copy.deepcopy(data))
 
     def update_sessions(self, mutator: Callable[[dict], Any]) -> Any:
         with self.locked():
-            data = self._read_unlocked(self.strand_dir / self.SESSIONS_FILE)
-            res = mutator(data)
-            self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, data)
+            work = copy.deepcopy(self._read_unlocked(self.strand_dir / self.SESSIONS_FILE))
+            res = mutator(work)
+            self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, work)
             return copy.deepcopy(res)
 
     # ── Drift Log ────────────────────────────────────────────────────
@@ -220,13 +233,13 @@ class StrandStore:
 
     def write_drift_log(self, data: dict) -> None:
         with self.locked():
-            self._write_unlocked(self.strand_dir / self.DRIFT_LOG_FILE, data)
+            self._write_unlocked(self.strand_dir / self.DRIFT_LOG_FILE, copy.deepcopy(data))
 
     def update_drift_log(self, mutator: Callable[[dict], Any]) -> Any:
         with self.locked():
-            data = self._read_unlocked(self.strand_dir / self.DRIFT_LOG_FILE)
-            res = mutator(data)
-            self._write_unlocked(self.strand_dir / self.DRIFT_LOG_FILE, data)
+            work = copy.deepcopy(self._read_unlocked(self.strand_dir / self.DRIFT_LOG_FILE))
+            res = mutator(work)
+            self._write_unlocked(self.strand_dir / self.DRIFT_LOG_FILE, work)
             return copy.deepcopy(res)
 
     # ── Human-Readable Markdown Sync ─────────────────────────────────
@@ -333,6 +346,7 @@ class StrandStore:
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                 f.write(content)
                 f.flush()
+                os.fsync(f.fileno())
             for attempt in range(8):
                 try:
                     os.replace(tmp_name, filepath)
