@@ -185,6 +185,26 @@ class DecisionLock:
         "instead", "rather", "dont", "don't",
     })
 
+    _CONFLICT_VERBS = frozenset({
+        "replace", "replacing", "switch", "switching", "swap", "swapping",
+        "migrate", "migrating", "convert", "converting", "remove", "removing",
+        "drop", "dropping", "delete", "deleting", "override", "overriding",
+        "bypass", "bypassing", "disable", "disabling", "change", "changing",
+        "rewrite", "rewriting", "abandon", "abandoning", "ditch", "ditching",
+        "substitute", "substituting", "deprecate", "deprecating", "instead",
+        "without", "versus",
+    })
+
+    _COMPATIBLE_VERBS = frozenset({
+        "display", "show", "showing", "dashboard", "analytics", "chart",
+        "charts", "report", "reporting", "query", "queries", "querying",
+        "read", "reading", "view", "viewing", "monitor", "monitoring",
+        "logging", "log", "metrics", "index", "indexing", "backup",
+        "inspect", "document", "docs", "test", "testing", "verify",
+        "verifying", "healthcheck", "paginate", "pagination", "seed",
+        "seeding", "pool", "pooling",
+    })
+
     _CLAUSE_CONT_WORDS = frozenset({"or", "and"})
 
     # Bidirectional concept aliases + competing clusters (pure stdlib, zero external APIs)
@@ -324,15 +344,20 @@ class DecisionLock:
         proposed_category: Optional[str] = None,
     ) -> dict:
         """
-        Check if a proposed action violates any locked decisions using:
-          1. Word-boundary token overlap
-          2. Explicit prohibition matching ("NOT MongoDB", "no GraphQL", "avoid celery")
-          3. Bidirectional competing-concept clusters ("Use PostgreSQL" vs "Switch to SQLite")
+        Classify how a proposed action interacts with locked decisions:
+          1. Conflicts (high confidence): prohibited hits, competing-cluster swaps,
+             or direct mutation/removal verbs against a locked choice.
+          2. Related harmless mentions (low confidence, allowed): compatible
+             read/analytics/monitoring uses without competing or replacement cues.
         """
         locked = self.list_decisions(locked_only=True)
         violations = []
+        related_decisions = []
         proposed_words = self._extract_tokens(proposed_action, min_len=2)
         proposed_concepts = self._extract_concepts(proposed_words)
+        has_conflict_verb = bool(proposed_words & self._CONFLICT_VERBS)
+        has_compatible_verb = bool(proposed_words & self._COMPATIBLE_VERBS)
+        is_file_edit_context = proposed_action.startswith(("Modifying ", "git_audit "))
 
         for dec in locked:
             dec_text = f"{dec['title']} {dec['description']}"
@@ -357,23 +382,62 @@ class DecisionLock:
                     if p_concept != a_concept and p_concept in cluster_members:
                         competing_hits.append(f"{p_concept} conflicts with {a_concept}")
 
-            if matching_keywords or prohibited_hits or competing_hits:
-                semantic_reasons = prohibited_hits + sorted(set(competing_hits))
+            semantic_reasons = prohibited_hits + sorted(set(competing_hits))
+
+            if semantic_reasons:
+                confidence = 0.95 if prohibited_hits else 0.90
+                reason = "; ".join(semantic_reasons[:4])
                 violations.append({
                     "decision_id": dec["id"],
                     "decision_title": dec["title"],
                     "decision_category": dec["category"],
+                    "classification": "conflict",
+                    "confidence": confidence,
+                    "reason": reason,
+                    "needs_approval": True,
                     "matching_keywords": (matching_keywords or semantic_reasons)[:10],
                     "semantic_conflicts": semantic_reasons[:10],
                     "severity": "high",
                 })
+            elif matching_keywords:
+                # Distinguish direct replacement/mutation vs compatible/harmless mention
+                is_direct_conflict = has_conflict_verb or (
+                    not has_compatible_verb and not is_file_edit_context
+                )
+                if is_direct_conflict:
+                    confidence = 0.80 if has_conflict_verb else 0.60
+                    violations.append({
+                        "decision_id": dec["id"],
+                        "decision_title": dec["title"],
+                        "decision_category": dec["category"],
+                        "classification": "conflict",
+                        "confidence": confidence,
+                        "reason": f"Touches locked terms ({', '.join(matching_keywords[:5])}) with change intent",
+                        "needs_approval": True,
+                        "matching_keywords": matching_keywords[:10],
+                        "semantic_conflicts": [],
+                        "severity": "high",
+                    })
+                else:
+                    related_decisions.append({
+                        "decision_id": dec["id"],
+                        "decision_title": dec["title"],
+                        "decision_category": dec["category"],
+                        "classification": "related",
+                        "confidence": 0.30,
+                        "reason": f"Compatible/related mention ({', '.join(matching_keywords[:5])})",
+                        "needs_approval": False,
+                        "matching_keywords": matching_keywords[:10],
+                        "severity": "low",
+                    })
 
         return {
             "has_violations": len(violations) > 0,
             "violation_count": len(violations),
             "violations": violations,
+            "related_decisions": related_decisions,
             "message": (
-                f"⚠️ DRIFT ALERT: {len(violations)} locked decision(s) may be affected by this action."
+                f"⚠️ DRIFT ALERT: {len(violations)} locked decision(s) conflict with this action."
                 if violations
                 else "✅ No violations detected. Action appears safe."
             ),

@@ -555,6 +555,12 @@ def strand_check_drift(
         lines.append(f"BLOCK: {block['message']}")
     for warn in result.get("warnings", []):
         lines.append(f"WARN: {warn['message']}")
+    for rel in result.get("related_decisions", []):
+        lines.append(f"INFO: Related locked decision [{rel['decision_id']}] {rel['decision_title']} ({rel.get('reason', '')})")
+    if result.get("callers"):
+        lines.append(f"CALLERS({result.get('caller_source', 'local_scan')}): {', '.join(result['callers'][:8])}")
+    for rt in result.get("related_tasks", []):
+        lines.append(f"TASK: [{rt['id']}] {rt['title']} ({rt['status']})")
     return "\n".join(lines)
 
 

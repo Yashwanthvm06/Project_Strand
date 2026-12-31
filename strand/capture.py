@@ -33,6 +33,20 @@ def _run_git(root: Path, args: List[str]) -> Optional[str]:
         return None
 
 
+def get_working_tree_files(store: StrandStorePort) -> List[str]:
+    """Return up to 20 modified/untracked file paths (excluding .strand/) from Git."""
+    status_raw = _run_git(store.project_root, ["status", "--porcelain", "-uall"]) or ""
+    files: List[str] = []
+    for line in status_raw.splitlines():
+        if len(line) > 3:
+            path = line[3:].strip().strip('"')
+            if " -> " in path:
+                path = path.split(" -> ")[-1]
+            if path and not path.lower().startswith(".strand"):
+                files.append(path)
+    return files[:20]
+
+
 def capture_baseline(store: StrandStorePort) -> Dict[str, object]:
     """Record tiny session-start baseline (HEAD SHA + completed task IDs + drift count)."""
     head = (_run_git(store.project_root, ["rev-parse", "--short", "HEAD"]) or "").strip()

@@ -16,6 +16,7 @@ from typing import Optional
 
 from .ports import StrandStorePort
 from .decisions import DecisionLock
+from .scanner import ProjectScanner
 
 
 def _norm_rel(path: str) -> str:
@@ -90,21 +91,36 @@ class DriftDetector:
                 result["allowed"] = False
                 break
 
-        # Check against locked decisions
+        # Check against locked decisions (distinguishing real conflicts vs compatible mentions)
         violation_check = self.decisions.check_violation(
             f"Modifying {filepath}: {change_description}"
         )
+        result["related_decisions"] = violation_check.get("related_decisions", [])
         if violation_check["has_violations"]:
             for v in violation_check["violations"]:
                 result["warnings"].append({
                     "type": "locked_decision_conflict",
                     "decision_id": v["decision_id"],
                     "decision_title": v["decision_title"],
+                    "confidence": v.get("confidence", 0.8),
+                    "reason": v.get("reason", ""),
                     "message": (
                         f"This change may conflict with locked decision: "
-                        f"{v['decision_title']}"
+                        f"{v['decision_title']} ({v.get('reason', '')})"
                     ),
                 })
+
+        # Surface unresolved/blocked tasks mentioning this file or module
+        if filepath != "general":
+            related_tasks = self._find_related_tasks(norm_path)
+            if related_tasks:
+                result["related_tasks"] = related_tasks
+                for rt in related_tasks[:3]:
+                    if rt.get("status") == "blocked":
+                        result["warnings"].append({
+                            "type": "related_blocked_task",
+                            "message": f"⚠️ Related task [{rt['id']}] '{rt['title']}' is currently blocked.",
+                        })
 
         # Check if it's a key architectural file
         key_files = dna.get("architecture", {}).get("key_files", [])
@@ -826,47 +842,143 @@ class DriftDetector:
                         ),
                     })
 
-        # 3. Blast-radius check on callers from Serena find_referencing_symbols
-        if operation == "rename" and referencing_paths is not None:
-            if not isinstance(referencing_paths, (list, tuple)):
+        # 3. Blast-radius check: use Serena referencing_paths when passed, else pure-stdlib local caller scan
+        effective_refs = referencing_paths
+        caller_source = "serena_lsp" if referencing_paths is not None else "local_scan"
+        if effective_refs is None and operation in ("rename", "replace", "delete"):
+            effective_refs = self._find_local_callers(norm_symbol, exclude_rel=norm_file)
+        result["caller_source"] = caller_source
+
+        if effective_refs is not None:
+            if not isinstance(effective_refs, (list, tuple)):
                 result["warnings"].append({
                     "type": "invalid_referencing_paths",
                     "message": "⚠️ referencing_paths must be a list of file paths; blast-radius check skipped.",
                 })
             else:
+                result["callers"] = list(effective_refs)[:20]
                 key_files = set(dna.get("architecture", {}).get("key_files", []))
-                for ref in referencing_paths:
+                for ref in effective_refs:
                     rn = self._canonical_rel(str(ref))
                     rc = rn.lower() if os.name == "nt" else rn
                     for frozen in frozen_list:
                         nf = _norm_rel(frozen)
                         cf = nf.lower() if os.name == "nt" else nf
                         if rc == cf or rc.startswith(cf + "/"):
-                            result["blocks"].append({
-                                "type": "frozen_caller_blast_radius",
-                                "message": f"🚫 BLOCKED: Renaming '{norm_symbol}' affects caller in frozen zone '{rn}'.",
-                            })
+                            if operation in ("rename", "delete"):
+                                result["blocks"].append({
+                                    "type": "frozen_caller_blast_radius",
+                                    "message": f"🚫 BLOCKED: {operation.title()} on '{norm_symbol}' affects caller in frozen zone '{rn}'.",
+                                })
+                            else:
+                                result["warnings"].append({
+                                    "type": "frozen_caller_blast_radius",
+                                    "message": f"⚠️ Editing '{norm_symbol}' affects caller in frozen zone '{rn}'.",
+                                })
                             break
                     if Path(rn).name in key_files:
                         result["warnings"].append({
                             "type": "key_file_caller",
-                            "message": f"⚠️ Renaming '{norm_symbol}' affects key file '{rn}'.",
+                            "message": f"⚠️ Changing '{norm_symbol}' affects key file '{rn}'.",
                         })
 
         # 4. Locked decision conflict check
         viol = self.decisions.check_violation(f"{operation} {norm_file}:{norm_symbol} {intent}")
+        result["related_decisions"] = viol.get("related_decisions", [])
         for v in viol.get("violations", []):
             result["warnings"].append({
                 "type": "locked_decision_conflict",
                 "decision_id": v["decision_id"],
+                "confidence": v.get("confidence", 0.8),
                 "message": f"⚠️ May conflict with locked decision: {v['decision_title']}",
             })
 
+        related_tasks = self._find_related_tasks(norm_file, norm_symbol)
+        if related_tasks:
+            result["related_tasks"] = related_tasks
+
         if result["blocks"]:
             result["allowed"] = False
+        result["approval_required"] = bool(result["blocks"])
         severity = "critical" if result["blocks"] else ("warning" if result["warnings"] else "info")
         self._log_drift_event("symbol_change", result, severity)
         return result
+
+    def _find_local_callers(self, symbol: str, exclude_rel: str = "", max_files: int = 400) -> list:
+        """Pure-stdlib cross-file caller scanner fallback when Serena LSP isn't active."""
+        leaf = symbol.split(".")[-1].strip()
+        if len(leaf) < 2:
+            return []
+        pat = re.compile(rf"\b{re.escape(leaf)}\b")
+        root = self.store.project_root
+        code_exts = {
+            ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".rs",
+            ".java", ".cs", ".kt", ".swift", ".c", ".cpp", ".h", ".rb",
+        }
+        skip_dirs = ProjectScanner.SKIP_DIRS | {".strand"}
+        matches = []
+        scanned = 0
+        stack = [root]
+        cmp_excl = exclude_rel.lower() if os.name == "nt" else exclude_rel
+
+        while stack and scanned < max_files:
+            curr = stack.pop()
+            try:
+                with os.scandir(curr) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith(".") and entry.name not in (".env",):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in skip_dirs and not entry.name.endswith(".egg-info"):
+                        stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    if Path(entry.name).suffix.lower() not in code_exts:
+                        continue
+                    scanned += 1
+                    try:
+                        if entry.stat().st_size > 262_144:
+                            continue
+                        rel = Path(entry.path).resolve().relative_to(root.resolve()).as_posix()
+                    except (OSError, ValueError):
+                        continue
+                    if (rel.lower() if os.name == "nt" else rel) == cmp_excl:
+                        continue
+                    try:
+                        txt = Path(entry.path).read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    if pat.search(txt):
+                        matches.append(rel)
+                        if len(matches) >= 25:
+                            return matches
+                    if scanned >= max_files:
+                        break
+        return matches
+
+    def _find_related_tasks(self, filepath: str, symbol: str = "") -> list:
+        """Find unfinished tasks whose title or notes reference this file or symbol."""
+        try:
+            prog = self.store.read_progress()
+        except Exception:
+            return []
+        needles = {Path(filepath).stem.lower(), Path(filepath).name.lower()}
+        if symbol:
+            needles.add(symbol.split(".")[-1].lower())
+        needles = {n for n in needles if len(n) >= 3 and n != "general"}
+        if not needles:
+            return []
+        hits = []
+        for ms in prog.get("milestones", []):
+            for t in ms.get("tasks", []):
+                if t.get("status") == "completed":
+                    continue
+                hay = f"{t.get('title', '')} {t.get('notes', '')}".lower()
+                if any(nd in hay for nd in needles):
+                    hits.append({"id": t["id"], "title": t["title"], "status": t["status"]})
+        return hits[:5]
 
     # ── Drift Log ────────────────────────────────────────────────────
 

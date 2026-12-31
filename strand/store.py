@@ -318,8 +318,22 @@ class StrandStore:
         if cached is not None and (cached[0], cached[1]) == sig:
             return cached[2]
 
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        bak_path = filepath.with_suffix(filepath.suffix + ".bak")
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except json.JSONDecodeError:
+            if bak_path.exists():
+                with open(bak_path, "r", encoding="utf-8") as bf:
+                    data = json.load(bf)
+                # Self-heal the corrupted primary JSON from its validated backup
+                self._atomic_write_text(filepath, json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+            else:
+                raise
+
+        if filepath.name == self.DNA_FILE and isinstance(data, dict):
+            self._normalize_dna_schema(data)
+
         try:
             st2 = filepath.stat()
             self._cache[key] = (st2.st_mtime_ns, st2.st_size, data)
@@ -330,11 +344,26 @@ class StrandStore:
     def _write_unlocked(self, filepath: Path, data: dict) -> None:
         payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
         self._atomic_write_text(filepath, payload)
+        # Keep a validated .bak snapshot for JSON corruption recovery
+        if filepath.suffix == ".json":
+            bak_path = filepath.with_suffix(".json.bak")
+            try:
+                bak_path.write_text(payload, encoding="utf-8")
+            except OSError:
+                pass
         try:
             st = filepath.stat()
             self._cache[filepath.name] = (st.st_mtime_ns, st.st_size, copy.deepcopy(data))
         except OSError:
             self._cache.pop(filepath.name, None)
+
+    def _normalize_dna_schema(self, data: dict) -> None:
+        """Migrate/backfill missing keys on older .strand/project_dna.json schemas."""
+        defaults = self._default_dna()
+        for key, val in defaults.items():
+            if key not in data:
+                data[key] = copy.deepcopy(val)
+        data.setdefault("strand_version", "1.0.0")
 
     def _atomic_write_text(self, filepath: Path, content: str) -> None:
         fd, tmp_name = tempfile.mkstemp(

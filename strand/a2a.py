@@ -2,12 +2,14 @@
 🧬 Strand DNA — A2A (Agent2Agent) Handoff Artifact Adapter
 Pure-stdlib implementation of A2A-compatible AgentCard and Task/Artifact
 handoff envelopes (`strand.a2a.handoff/v1`) with an unkeyed SHA-256
-integrity digest (detects accidental corruption/edits; NOT cryptographic signing).
+integrity digest and optional keyed HMAC-SHA256 signing (`STRAND_HANDOFF_SECRET`).
 """
 
 from datetime import datetime
 import hashlib
+import hmac
 import json
+import os
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -22,10 +24,18 @@ from .progress import ProgressTracker
 SCHEMA_VERSION = "strand.a2a.handoff/v1"
 
 
-def _canonical_digest(data: dict) -> str:
-    payload = {k: v for k, v in data.items() if k != "handoff_digest"}
+def _canonical_json_bytes(data: dict) -> bytes:
+    payload = {k: v for k, v in data.items() if k not in ("handoff_digest", "handoff_hmac")}
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return raw.encode("utf-8")
+
+
+def _canonical_digest(data: dict) -> str:
+    return hashlib.sha256(_canonical_json_bytes(data)).hexdigest()
+
+
+def _canonical_hmac(data: dict, secret: str) -> str:
+    return hmac.new(secret.encode("utf-8"), _canonical_json_bytes(data), hashlib.sha256).hexdigest()
 
 
 def build_agent_card(project_name: str = "") -> Dict[str, Any]:
@@ -63,6 +73,7 @@ def export_handoff_artifact(
     store: StrandStorePort,
     target_model: str = "",
     task_id: str = "",
+    signing_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Export an A2A Task+Artifact bundle (TextPart AI-Zip + DataPart structured JSON)."""
     dna_gen = DNAGenerator(store)
@@ -124,6 +135,9 @@ def export_handoff_artifact(
         },
     }
     data_part["handoff_digest"] = _canonical_digest(data_part)
+    secret = signing_key if signing_key is not None else os.environ.get("STRAND_HANDOFF_SECRET", "")
+    if secret:
+        data_part["handoff_hmac"] = _canonical_hmac(data_part, secret)
 
     return {
         "id": task_id or f"task_handoff_{uuid.uuid4().hex[:8]}",
@@ -144,8 +158,11 @@ def export_handoff_artifact(
     }
 
 
-def validate_handoff_artifact(artifact: Dict[str, Any]) -> Tuple[bool, List[str]]:
-    """Validate A2A handoff envelope structure and SHA-256 digest integrity."""
+def validate_handoff_artifact(
+    artifact: Dict[str, Any],
+    signing_key: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Validate A2A handoff structure, SHA-256 digest, and optional HMAC-SHA256 signature."""
     errors: List[str] = []
     if not isinstance(artifact, dict):
         return False, ["Artifact must be a JSON object."]
@@ -168,6 +185,14 @@ def validate_handoff_artifact(artifact: Dict[str, Any]) -> Tuple[bool, List[str]
     expected = data_part.get("handoff_digest")
     if not expected or expected != _canonical_digest(data_part):
         errors.append("SHA-256 handoff_digest mismatch (artifact tampered or corrupted).")
+
+    secret = signing_key if signing_key is not None else os.environ.get("STRAND_HANDOFF_SECRET", "")
+    if secret:
+        provided_hmac = data_part.get("handoff_hmac", "")
+        if not isinstance(provided_hmac, str) or not hmac.compare_digest(
+            provided_hmac, _canonical_hmac(data_part, secret)
+        ):
+            errors.append("HMAC-SHA256 handoff_hmac verification failed.")
 
     for req in ("session", "dna_compact", "locked_decisions", "progress"):
         if req not in data_part:
@@ -204,9 +229,10 @@ def ingest_handoff_artifact(
     artifact: Dict[str, Any],
     incoming_model: str = "incoming-agent",
     force: bool = False,
+    signing_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate an A2A handoff artifact, reject conflicts unless force=True, and record arrival."""
-    ok, errors = validate_handoff_artifact(artifact)
+    ok, errors = validate_handoff_artifact(artifact, signing_key=signing_key)
     if not ok:
         return {"accepted": False, "errors": errors, "conflicts": []}
 

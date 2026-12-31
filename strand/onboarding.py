@@ -6,11 +6,12 @@ before it's allowed to make any changes. No shortcuts.
 
 from pathlib import Path
 import json
+import os
 import uuid
 from datetime import datetime
 from typing import Optional
 
-from .capture import capture_baseline, capture_session_delta
+from .capture import capture_baseline, capture_session_delta, get_working_tree_files
 from .ports import StrandStorePort
 from .decisions import DecisionLock
 from .progress import ProgressTracker
@@ -229,6 +230,8 @@ class OnboardingGate:
             if need_capture
             else {}
         )
+        # Always verify AI-claimed modified files against actual Git working tree changes
+        actual_git_files = get_working_tree_files(self.store)
 
         def _mut(data: dict) -> dict:
             for s in data["sessions"]:
@@ -244,10 +247,20 @@ class OnboardingGate:
                         s["work_done"] = list(work_done)
                     elif not was_ended or not s.get("work_done"):
                         s["work_done"] = list(delta.get("work_done", s.get("work_done", [])))
+
                     if files_modified:
-                        s["files_modified"] = list(files_modified)
+                        claimed = list(files_modified)
+                        claimed_set = {f.lower() if os.name == "nt" else f for f in claimed}
+                        unreported = [
+                            gf for gf in actual_git_files
+                            if (gf.lower() if os.name == "nt" else gf) not in claimed_set
+                        ]
+                        s["files_modified"] = (claimed + unreported)[:15]
+                        if unreported:
+                            s["unreported_files"] = unreported[:10]
                     elif not was_ended or not s.get("files_modified"):
                         s["files_modified"] = list(delta.get("files_modified", s.get("files_modified", [])))
+
                     if failed_attempts:
                         s["failed_attempts"] = list(failed_attempts)
                     else:

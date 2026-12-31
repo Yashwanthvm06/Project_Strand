@@ -213,7 +213,7 @@ def test_strand_end_to_end():
         assert drift.check_span_locks(target_path="session.ts")["allowed"] is True
 
         rules_created = gen.write_client_rules()
-        assert "CLAUDE.md" in rules_created and ".cursorrules" in rules_created
+        assert {"CLAUDE.md", ".cursorrules", "AGENTS.md", "GEMINI.md"}.issubset(set(rules_created))
 
         # Task dependency gating: mark ms1 done, then test blocked task in ms3 after ms2
         pt.update_task(ms1["tasks"][2]["id"], "completed", completed_by="claude")
@@ -496,6 +496,24 @@ def test_review_regressions():
         assert dec.check_violation("Add a Flask blueprint for admin")["has_violations"] is True
         assert dec.check_violation("Schedule background jobs with Celery")["has_violations"] is True
         assert "(why: Stateless edge verify)" in dec.get_locked_constraints(compact=True)
+        # Compatible harmless mention must NOT cause a false-positive violation/block
+        harmless = dec.check_violation("Add a dashboard to display PostgreSQL analytics")
+        assert harmless["has_violations"] is False and len(harmless["related_decisions"]) >= 1
+        assert DriftDetector(store).check_architecture_change("feature", "Add a dashboard to display PostgreSQL analytics")["allowed"] is True
+
+        # 5a. Pure-stdlib local caller scan + related task surfacing (without Serena)
+        (root / "utils.py").write_text("def helper_fn():\n    return 42\n", encoding="utf-8")
+        (root / "src" / "auth").mkdir(parents=True, exist_ok=True)
+        (root / "src" / "auth" / "gate.py").write_text("from utils import helper_fn\nx = helper_fn()\n", encoding="utf-8")
+        gen.freeze_path("src/auth")
+        local_blast = DriftDetector(store).check_symbol_change("utils.py", "helper_fn", operation="rename")
+        assert local_blast["allowed"] is False and local_blast["caller_source"] == "local_scan"
+        assert "src/auth/gate.py" in local_blast.get("callers", [])
+
+        # 5aa. Storage .json.bak corruption self-healing
+        (root / ".strand" / "decisions.json").write_text("{corrupt_json", encoding="utf-8")
+        healed_decs = store.read_decisions()
+        assert len(healed_decs.get("decisions", [])) >= 3, "Corrupted JSON must auto-heal from .json.bak"
 
         # 5b. Requirements consistency check
         proj_root_repo = Path(__file__).resolve().parent
@@ -590,7 +608,7 @@ def test_review_regressions():
         delta = capture_session_delta(store, baseline=None, from_last_commit=True)
         assert delta["work_done"] == [] and delta["drift_blocks"] == 0, f"Unexpected fabricated delta: {delta}"
 
-        # 9. A2A: malformed field types rejected + conflicts rejected unless force=True
+        # 9. A2A: malformed field types rejected + conflicts rejected unless force=True + HMAC signing
         bad_art = export_handoff_artifact(store, target_model="gpt")
         bad_art["artifacts"][0]["parts"][1]["data"]["locked_decisions"] = "not-a-list"
         bad_art["artifacts"][0]["parts"][1]["data"]["handoff_digest"] = _canonical_digest(bad_art["artifacts"][0]["parts"][1]["data"])
@@ -606,6 +624,18 @@ def test_review_regressions():
         )
         assert ingest_handoff_artifact(store, conflict_art)["accepted"] is False
         assert ingest_handoff_artifact(store, conflict_art, force=True)["accepted"] is True
+
+        signed_art = export_handoff_artifact(store, target_model="gpt", signing_key="secret-k")
+        assert validate_handoff_artifact(signed_art, signing_key="secret-k")[0] is True
+        assert validate_handoff_artifact(signed_art, signing_key="wrong-k")[0] is False
+        assert ingest_handoff_artifact(store, signed_art, incoming_model="gpt", signing_key="secret-k")["accepted"] is True
+
+        # 10. Claim-vs-Git truth verification in end_session + 4-model handoff chain
+        (root / "silent_edit.py").write_text("x = 1\n", encoding="utf-8")
+        s_truth = gate.start_session("cursor")
+        ended_truth = gate.end_session(s_truth["id"], summary="Touched utils", files_modified=["utils.py"])
+        assert "silent_edit.py" in ended_truth["files_modified"], "Silent uncommitted edits must be merged"
+        assert "silent_edit.py" in ended_truth.get("unreported_files", []), "Omitted edits must be flagged"
 
         print("✅ All brutal-review regression tests passed!")
     finally:

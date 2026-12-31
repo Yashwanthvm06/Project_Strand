@@ -24,10 +24,10 @@
   - **Post-edit detection** (`git_audit`) inspects uncommitted edits, dependency manifest diffs, and SHA-256 function/span hashes.
   - **Commit-time blocking** (`git_hook=True` / `python -m strand.hook install`) installs a local Git `pre-commit` hook that rejects commits touching frozen paths, tampered locked spans, or competing/removed approved dependencies.
 - **Zero-Token Auto Session Capture:** Captures compact Git + task deltas (`files_modified`, `diff_stat`, newly completed tasks, drift-block counts) with zero raw chat transcripts and zero LLM calls — optional `post-commit` hook captures every commit automatically.
-- **Clean, Zero-Bloat Local Storage:** Stores everything inside `.strand/` as compact JSON + auto-synced `.strand/STRAND.md` using only Python stdlib + `mcp>=2.0.0`, atomic `os.replace()` writes, and cross-process `.strand.lock` file locking.
+- **Clean, Zero-Bloat Local Storage:** Stores everything inside `.strand/` as compact JSON + `.json.bak` corruption backups + auto-synced `.strand/STRAND.md` using only Python stdlib + `mcp>=2.0.0`, atomic `os.replace()` writes, and cross-process `.strand.lock` file locking.
 - **Dependency-Gated Task Planning:** Milestones and tasks support validated `depends_on` DAGs with cycle detection and prerequisite completion gating.
-- **Function/Span Locking + Symbol-Change Gate:** Python `ast` + JS/TS lexer span hashing, plus a `symbol_change` gate with caller blast-radius checks for LSP-backed symbol tools.
-- **A2A-Compatible Handoff Envelopes:** Exports and validates structured `strand.a2a.handoff/v1` `AgentCard` + `Task`/`Artifact` bundles (`TextPart` + `DataPart` with unkeyed SHA-256 integrity digest; detects edits/corruption, not cryptographic signing).
+- **Function/Span Locking + Caller Blast-Radius Gate:** Python `ast` + JS/TS/Go/Rust/Java lexer span hashing, plus a `symbol_change` gate with automatic local caller scanning (or Serena LSP `referencing_paths`) and frozen-zone checks.
+- **A2A-Compatible Handoff Envelopes:** Exports and validates structured `strand.a2a.handoff/v1` `AgentCard` + `Task`/`Artifact` bundles (`TextPart` + `DataPart` with SHA-256 integrity digest and optional `STRAND_HANDOFF_SECRET` HMAC-SHA256 signing).
 - **Offline Synonym Search & Global Rules:** Weighted keyword/synonym search across decisions, tasks, stack, guidelines, and sessions, plus optional cross-project rules in `~/.strand/global_dna.json`.
 
 ---
@@ -103,7 +103,7 @@ You don't need to memorize tool names. Speak in plain English and the AI drives 
 
 | What You Say | What Strand Does |
 |---|---|
-| *"Start tracking this project and enable git hooks"* | Scans repo, creates `.strand/`, optionally writes `CLAUDE.md`/`.cursorrules`, and installs `pre-commit`/`post-commit` hooks |
+| *"Start tracking this project and enable git hooks"* | Scans repo, creates `.strand/`, optionally writes `CLAUDE.md`/`.cursorrules`/`AGENTS.md`/`GEMINI.md`, and installs `pre-commit`/`post-commit` hooks |
 | *"Lock PostgreSQL and freeze `auth.py:login`"* | Records locked decision + hashes `login()` for drift checks & commit auditing |
 | *"I hit my limit, switching to Gemini"* | Auto-captures delta summary & produces a compact handoff |
 | *"Continue the project"* (in a new session) | Loads `AI-Zip` state, locked rules, blockers, and next unblocked task |
