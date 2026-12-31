@@ -92,6 +92,7 @@ def capture_session_delta(
 
     # Only attribute tasks/drift deltas when a session baseline was captured
     tasks_done: List[str] = []
+    unresolved_tasks: List[str] = []
     drift_blocks = 0
     if baseline is not None:
         prev_done = set(baseline.get("completed_task_ids", []))
@@ -100,9 +101,12 @@ def capture_session_delta(
                 for t in ms.get("tasks", []):
                     if t.get("status") == "completed" and t["id"] not in prev_done:
                         tasks_done.append(t["title"])
+                    elif not from_last_commit and t.get("status") == "in_progress":
+                        unresolved_tasks.append(f"In progress: {t['title']}")
         except Exception:
             pass
         tasks_done = tasks_done[:6]
+        unresolved_tasks = unresolved_tasks[:4]
 
         prev_drift = int(baseline.get("drift_count", 0))
         try:
@@ -130,6 +134,7 @@ def capture_session_delta(
         "summary": summary,
         "files_modified": files,
         "work_done": tasks_done,
+        "unresolved": unresolved_tasks,
         "diff_stat": diff_stat,
         "drift_blocks": drift_blocks,
         "captured_at": datetime.now().isoformat(),

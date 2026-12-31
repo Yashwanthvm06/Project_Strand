@@ -166,8 +166,10 @@ def strand_session(
     summary: str = "",
     work_done: str = "",
     files_modified: str = "",
+    failed_attempts: str = "",
+    unresolved: str = "",
 ) -> str:
-    """Manage sessions: action=start|end|handoff|ingest_handoff|status. Comma-separated work_done/files_modified."""
+    """Manage sessions: action=start|end|handoff|ingest_handoff|status. Comma-separated work_done/files_modified/failed_attempts/unresolved."""
     if not _c.store.is_initialized():
         return "ERR: Not initialized. Call strand_setup first."
 
@@ -209,7 +211,17 @@ def strand_session(
         try:
             work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
             files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
-            session = _c.onboarding.end_session(session_id, summary, work_list, files_list, auto_capture=True)
+            failed_list = [x.strip() for x in failed_attempts.split(",") if x.strip()] if failed_attempts else []
+            unresolved_list = [x.strip() for x in unresolved.split(",") if x.strip()] if unresolved else []
+            session = _c.onboarding.end_session(
+                session_id,
+                summary,
+                work_list,
+                files_list,
+                auto_capture=True,
+                failed_attempts=failed_list or None,
+                unresolved=unresolved_list or None,
+            )
             return (
                 f"OK session ended ({session['id']}): {session['summary']} "
                 f"[{len(session['work_done'])} items, {len(session['files_modified'])} files]"
@@ -233,6 +245,10 @@ def strand_session(
             parts.append(f"LAST:[{last.get('model','?')}] {last.get('summary','')}")
             if last.get("files_modified"):
                 parts.append(f"FILES:{','.join(last['files_modified'][:8])}")
+            if last.get("failed_attempts"):
+                parts.append(f"FAILED:{'; '.join(last['failed_attempts'][:4])}")
+            if last.get("unresolved"):
+                parts.append(f"UNRESOLVED:{'; '.join(last['unresolved'][:4])}")
         if dna.get("frozen_paths"):
             parts.append(f"FROZEN:{','.join(dna['frozen_paths'])}")
         if dna.get("locked_spans"):

@@ -91,6 +91,8 @@ def export_handoff_artifact(
             "target_model": target_model,
             "summary": last_sess.get("summary", ""),
             "files_modified": last_sess.get("files_modified", [])[:10],
+            "failed_attempts": last_sess.get("failed_attempts", [])[:6],
+            "unresolved": last_sess.get("unresolved", [])[:6],
             "diff_stat": last_sess.get("diff_stat", ""),
         },
         "dna_compact": compact_dna,

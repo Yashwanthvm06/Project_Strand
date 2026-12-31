@@ -484,10 +484,40 @@ def test_review_regressions():
         java_file.write_text("public class Greeter {\n  public String greet() { return \"hi\"; }\n}\n", encoding="utf-8")
         assert "public String greet()" in extract_span_text(java_file, "Greeter.greet")
 
-        # 5. Decisions 3-letter & dotted tokens
+        # 5. Decisions 3-letter, dotted tokens, semantic clusters, prohibitions & intent
         dec = DecisionLock(store)
-        dec.add_decision("JWT Auth", "Use JWT with Next.js", "architecture", locked=True)
+        dec.add_decision("JWT Auth", "Use JWT with Next.js", "architecture", locked=True, reason="Stateless edge verify")
         assert dec.check_violation("Replace JWT in Next.js")["has_violations"] is True
+        dec.add_decision("Use PostgreSQL", "Primary DB is PostgreSQL, NOT MongoDB or SQLite", "database", locked=True)
+        dec.add_decision("FastAPI API", "Build REST backend with FastAPI; avoid celery", "architecture", locked=True)
+        assert dec.check_violation("Switch primary storage to SQLite")["has_violations"] is True
+        assert dec.check_violation("Migrate persistence layer to DynamoDB")["has_violations"] is True
+        assert dec.check_violation("Switch authentication to session cookies")["has_violations"] is True
+        assert dec.check_violation("Add a Flask blueprint for admin")["has_violations"] is True
+        assert dec.check_violation("Schedule background jobs with Celery")["has_violations"] is True
+        assert "(why: Stateless edge verify)" in dec.get_locked_constraints(compact=True)
+
+        # 5b. Requirements consistency check
+        proj_root_repo = Path(__file__).resolve().parent
+        req_text = (proj_root_repo / "requirements.txt").read_text(encoding="utf-8")
+        pyp_text = (proj_root_repo / "pyproject.toml").read_text(encoding="utf-8")
+        assert "mcp>=2.0.0" in req_text and "mcp>=2.0.0" in pyp_text
+
+        # 5c. Intent, failed_attempts & unresolved work capture (manual + auto in_progress)
+        ms_cap = pt.add_milestone("Capture", "", ["Work A"])
+        pt.update_task(ms_cap["tasks"][0]["id"], "in_progress")
+        gate = OnboardingGate(store)
+        s_cap = gate.start_session("claude")
+        ended_cap = gate.end_session(
+            s_cap["id"],
+            failed_attempts=["Regex parser broke on templates"],
+        )
+        assert ended_cap["failed_attempts"] == ["Regex parser broke on templates"]
+        assert any("Work A" in u for u in ended_cap["unresolved"]), f"Must auto-capture in_progress task: {ended_cap}"
+        cap_briefing = gate.generate_onboarding()
+        assert "FAILED[DO NOT REPEAT]: Regex parser broke on templates" in cap_briefing
+        assert "UNRESOLVED: In progress: Work A" in cap_briefing
+        pt.update_task(ms_cap["tasks"][0]["id"], "completed", completed_by="claude")
 
         # 6. Drift canonical paths, version-stripped deps, Serena '/' normalization, canonical whitespace hash
         drift = DriftDetector(store)
@@ -530,6 +560,16 @@ def test_review_regressions():
         subprocess.run(["git", "add", ".strand/project_dna.json"], cwd=tmp, check=True, capture_output=True)
         tamper_audit = drift.audit_git_changes(staged_only=True)
         assert tamper_audit["allowed"] is False and any(b["type"] == "governance_tamper" for b in tamper_audit["blocks"])
+        subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=tmp, check=True, capture_output=True)
+
+        # Tampering with .strand/decisions.json (unlocking a locked decision) in staged index must be blocked
+        tampered_decs = json.loads((root / ".strand" / "decisions.json").read_text(encoding="utf-8"))
+        for d in tampered_decs["decisions"]:
+            d["locked"] = False
+        (root / ".strand" / "decisions.json").write_text(json.dumps(tampered_decs), encoding="utf-8")
+        subprocess.run(["git", "add", ".strand/decisions.json"], cwd=tmp, check=True, capture_output=True)
+        dec_tamper = drift.audit_git_changes(staged_only=True)
+        assert dec_tamper["allowed"] is False and any(b["type"] == "governance_tamper" for b in dec_tamper["blocks"])
         subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=tmp, check=True, capture_output=True)
 
         # from_index=True must NOT fall back to disk when file is removed from index
@@ -631,7 +671,65 @@ def test_mcp_server_tools():
         shutil.rmtree(tmp_mcp, ignore_errors=True)
 
 
+def test_mcp_stdio_wire_protocol():
+    """Verify real subprocess stdio JSON-RPC framing across initialize, list, and tool calls."""
+    import sys
+
+    tmp_stdio = tempfile.mkdtemp(prefix="strand_stdio_")
+    try:
+        with open(os.path.join(tmp_stdio, "pyproject.toml"), "w", encoding="utf-8") as f:
+            f.write('[project]\nname = "stdio-app"\ndependencies = ["fastapi>=0.110"]\n')
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "strand", "--project-root", tmp_stdio],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        try:
+            messages = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "resources/list"},
+                {"jsonrpc": "2.0", "id": 4, "method": "prompts/list"},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "strand_setup", "arguments": {"project_name": "StdioTest"}}},
+            ]
+            assert proc.stdin is not None and proc.stdout is not None
+            for msg in messages:
+                proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+
+            responses = {}
+            while len(responses) < 5:
+                raw_line = proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if "id" in obj:
+                    responses[obj["id"]] = obj
+            proc.stdin.close()
+
+            assert 1 in responses and "result" in responses[1], f"Missing initialize: {responses}"
+            assert len(responses[2]["result"]["tools"]) == 7
+            assert len(responses[3]["result"]["resources"]) == 7
+            assert len(responses[4]["result"]["prompts"]) == 2
+            assert not responses[5]["result"].get("isError", False)
+            print("✅ Real stdio MCP JSON-RPC protocol verified (7 tools, 7 resources, 2 prompts)!")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+    finally:
+        shutil.rmtree(tmp_stdio, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_strand_end_to_end()
     test_review_regressions()
     test_mcp_server_tools()
+    test_mcp_stdio_wire_protocol()

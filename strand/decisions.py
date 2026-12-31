@@ -138,7 +138,8 @@ class DecisionLock:
         if compact:
             lines = ["LOCKS[DO NOT CHANGE]:"]
             for dec in locked:
-                lines.append(f"- [{dec['category']}] {dec['title']}: {dec['description']}")
+                why = f" (why: {dec['reason']})" if dec.get("reason") else ""
+                lines.append(f"- [{dec['category']}] {dec['title']}: {dec['description']}{why}")
             return "\n".join(lines)
 
         lines = [
@@ -178,6 +179,90 @@ class DecisionLock:
         "way", "own", "two", "put", "let", "yet", "off",
     })
 
+    _NEGATION_CUES = frozenset({
+        "no", "not", "never", "avoid", "without", "ban", "banned",
+        "forbid", "forbidden", "prohibit", "prohibited", "neither", "nor",
+        "instead", "rather", "dont", "don't",
+    })
+
+    _CLAUSE_CONT_WORDS = frozenset({"or", "and"})
+
+    # Bidirectional concept aliases + competing clusters (pure stdlib, zero external APIs)
+    _CONCEPT_ALIASES = {
+        # Databases
+        "postgres": "postgresql", "postgresql": "postgresql", "psql": "postgresql", "psycopg2": "postgresql",
+        "mysql": "mysql", "mariadb": "mysql",
+        "sqlite": "sqlite", "sqlite3": "sqlite", "better-sqlite3": "sqlite",
+        "mongo": "mongodb", "mongodb": "mongodb", "mongoose": "mongodb", "pymongo": "mongodb",
+        "dynamodb": "dynamodb", "couchdb": "couchdb", "firestore": "firestore", "cassandra": "cassandra",
+        # Frontend
+        "react": "react", "reactjs": "react",
+        "vue": "vue", "vuejs": "vue", "vue.js": "vue",
+        "angular": "angular", "angularjs": "angular",
+        "svelte": "svelte", "sveltekit": "svelte",
+        "solid": "solidjs", "solidjs": "solidjs", "preact": "preact",
+        # Meta-frameworks
+        "next": "nextjs", "nextjs": "nextjs", "next.js": "nextjs",
+        "nuxt": "nuxtjs", "nuxtjs": "nuxtjs", "nuxt.js": "nuxtjs",
+        "remix": "remix", "astro": "astro",
+        # Backend JS/TS
+        "express": "express", "expressjs": "express",
+        "fastify": "fastify", "koa": "koa", "hono": "hono", "nestjs": "nestjs",
+        # Backend Python
+        "fastapi": "fastapi", "flask": "flask", "django": "django",
+        # ORMs
+        "prisma": "prisma", "sequelize": "sequelize", "typeorm": "typeorm",
+        "drizzle": "drizzle", "knex": "knex",
+        "sqlalchemy": "sqlalchemy", "tortoise": "tortoise", "peewee": "peewee",
+        # API styles
+        "rest": "rest", "restful": "rest",
+        "graphql": "graphql", "apollo": "graphql",
+        "grpc": "grpc", "trpc": "trpc", "soap": "soap",
+        # Auth
+        "jwt": "jwt", "bearer": "jwt",
+        "oauth": "oauth", "oauth2": "oauth",
+        "cookie": "session_cookie", "cookies": "session_cookie", "session": "session_cookie",
+        "saml": "saml", "passkey": "passkey", "webauthn": "passkey",
+        # Styling
+        "tailwind": "tailwind", "tailwindcss": "tailwind",
+        "bootstrap": "bootstrap", "bulma": "bulma", "mui": "mui",
+        # State
+        "redux": "redux", "zustand": "zustand", "mobx": "mobx",
+        "recoil": "recoil", "jotai": "jotai", "pinia": "pinia",
+        # Tests
+        "pytest": "pytest", "unittest": "unittest",
+        "jest": "jest", "vitest": "vitest", "mocha": "mocha",
+        "playwright": "playwright", "cypress": "cypress",
+        # Architectures
+        "monolith": "monolith", "monolithic": "monolith",
+        "microservices": "microservices", "microservice": "microservices",
+        "serverless": "serverless", "lambda": "serverless",
+    }
+
+    _SEMANTIC_CLUSTERS = (
+        ("database", frozenset({"postgresql", "mysql", "sqlite", "mongodb", "dynamodb", "couchdb", "firestore", "cassandra"})),
+        ("frontend", frozenset({"react", "vue", "angular", "svelte", "solidjs", "preact"})),
+        ("meta_framework", frozenset({"nextjs", "nuxtjs", "remix", "astro"})),
+        ("node_backend", frozenset({"express", "fastify", "koa", "hono", "nestjs"})),
+        ("python_backend", frozenset({"fastapi", "flask", "django"})),
+        ("node_orm", frozenset({"prisma", "sequelize", "typeorm", "drizzle", "knex"})),
+        ("python_orm", frozenset({"sqlalchemy", "tortoise", "peewee"})),
+        ("api_style", frozenset({"rest", "graphql", "grpc", "trpc", "soap"})),
+        ("auth", frozenset({"jwt", "session_cookie", "saml", "passkey"})),
+        ("styling", frozenset({"tailwind", "bootstrap", "bulma", "mui"})),
+        ("state", frozenset({"redux", "zustand", "mobx", "recoil", "jotai", "pinia"})),
+        ("js_testing", frozenset({"jest", "vitest", "mocha"})),
+        ("py_testing", frozenset({"pytest", "unittest"})),
+        ("e2e_testing", frozenset({"playwright", "cypress"})),
+        ("architecture", frozenset({"monolith", "microservices", "serverless"})),
+    )
+
+    _CONCEPT_TO_CLUSTER = {
+        concept: (cluster_name, members)
+        for cluster_name, members in _SEMANTIC_CLUSTERS
+        for concept in members
+    }
+
     @staticmethod
     def _extract_tokens(text: str, min_len: int = 3) -> set:
         """Extract normalized word tokens, keeping 3-letter tech terms and dotted/hyphenated names."""
@@ -192,39 +277,94 @@ class DecisionLock:
                             tokens.add(part)
         return tokens
 
+    @classmethod
+    def _extract_concepts(cls, tokens: set) -> set:
+        return {cls._CONCEPT_ALIASES[t] for t in tokens if t in cls._CONCEPT_ALIASES}
+
+    @classmethod
+    def _split_affirmed_and_prohibited(cls, text: str) -> tuple:
+        """Split decision text into affirmed concepts vs explicitly prohibited terms/concepts."""
+        affirmed_tokens = set()
+        prohibited_tokens = set()
+        negating = False
+
+        for raw in text.lower().split():
+            has_boundary = any(ch in raw for ch in (",", ";", ".", "!", "?", "\n", "—"))
+            cleaned = raw.strip(".,:;!?()[]{}\"'`/_—-")
+            if cleaned in cls._NEGATION_CUES:
+                negating = True
+                if has_boundary:
+                    negating = False
+                continue
+
+            if cleaned in ("use", "using", "prefer", "keep", "only", "but") and not negating:
+                continue
+
+            if len(cleaned) >= 2:
+                target = prohibited_tokens if negating else affirmed_tokens
+                if len(cleaned) >= 3 and all(c.isalnum() or c in ".-" for c in cleaned) and cleaned not in cls._STOPWORDS:
+                    target.add(cleaned)
+                    if "-" in cleaned or "." in cleaned:
+                        for part in cleaned.replace(".", "-").split("-"):
+                            if len(part) >= 3 and part.isalnum() and part not in cls._STOPWORDS:
+                                target.add(part)
+
+            if has_boundary or (negating and cleaned not in cls._CLAUSE_CONT_WORDS and cleaned not in cls._CONCEPT_ALIASES and cleaned in cls._STOPWORDS):
+                negating = False
+
+        return (
+            cls._extract_concepts(affirmed_tokens),
+            cls._extract_concepts(prohibited_tokens),
+            prohibited_tokens,
+        )
+
     def check_violation(
         self,
         proposed_action: str,
         proposed_category: Optional[str] = None,
     ) -> dict:
         """
-        Check if a proposed action violates any locked decisions.
-
-        Args:
-            proposed_action: Description of what the AI wants to do
-            proposed_category: Category of the proposed change
-
-        Returns:
-            Dict with has_violations, violations list, and message
+        Check if a proposed action violates any locked decisions using:
+          1. Word-boundary token overlap
+          2. Explicit prohibition matching ("NOT MongoDB", "no GraphQL", "avoid celery")
+          3. Bidirectional competing-concept clusters ("Use PostgreSQL" vs "Switch to SQLite")
         """
         locked = self.list_decisions(locked_only=True)
         violations = []
-        proposed_words = self._extract_tokens(proposed_action, min_len=3)
+        proposed_words = self._extract_tokens(proposed_action, min_len=2)
+        proposed_concepts = self._extract_concepts(proposed_words)
 
         for dec in locked:
             dec_text = f"{dec['title']} {dec['description']}"
             dec_keywords = {
                 kw for kw in self._extract_tokens(dec_text, min_len=3)
-                if kw not in self._STOPWORDS
+                if kw not in self._STOPWORDS and kw not in self._NEGATION_CUES
             }
             matching_keywords = [kw for kw in dec_keywords if kw in proposed_words]
 
-            if matching_keywords:
+            affirmed_c, prohibited_c, prohibited_terms = self._split_affirmed_and_prohibited(dec_text)
+            prohibited_hits = sorted(
+                list((prohibited_c & proposed_concepts) | (prohibited_terms & proposed_words))
+            )
+
+            competing_hits = []
+            for a_concept in affirmed_c:
+                cluster_info = self._CONCEPT_TO_CLUSTER.get(a_concept)
+                if not cluster_info:
+                    continue
+                _, cluster_members = cluster_info
+                for p_concept in proposed_concepts:
+                    if p_concept != a_concept and p_concept in cluster_members:
+                        competing_hits.append(f"{p_concept} conflicts with {a_concept}")
+
+            if matching_keywords or prohibited_hits or competing_hits:
+                semantic_reasons = prohibited_hits + sorted(set(competing_hits))
                 violations.append({
                     "decision_id": dec["id"],
                     "decision_title": dec["title"],
                     "decision_category": dec["category"],
-                    "matching_keywords": matching_keywords[:10],
+                    "matching_keywords": (matching_keywords or semantic_reasons)[:10],
+                    "semantic_conflicts": semantic_reasons[:10],
                     "severity": "high",
                 })
 

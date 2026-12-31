@@ -134,7 +134,7 @@ RULES: Work from NEXT | Respect LOCKS | `strand_check_drift` before arch/dep/git
 | Tool | Purpose |
 |---|---|
 | `strand_setup` | Initialize (`auto_rules=True`, `git_hook=True`) or `rescan` |
-| `strand_session` | `start`, `end` (auto-captures delta when fields omitted), `handoff` (`summary="a2a"` for A2A JSON), `ingest_handoff`, or `status` |
+| `strand_session` | `start`, `end` (auto-captures delta, `failed_attempts`, and `unresolved` work), `handoff` (`summary="a2a"` for A2A JSON), `ingest_handoff`, or `status` |
 | `strand_dna` | `get` (`full=True` for full JSON), `approve`, `update`, `add_guideline`, `add_constraint`, `freeze`/`unfreeze` (paths & `file:symbol` spans; `unfreeze` requires `confirm_user_approved=True`), `global_rule`, `search` |
 | `strand_decisions` | `lock`, `unlock` (`confirm_user_approved=True`), or `list` |
 | `strand_progress` | `report`, `add_milestone`, `add_task` (`depends_on`), or `update_task` |

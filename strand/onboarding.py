@@ -137,6 +137,19 @@ class OnboardingGate:
             summary = last.get("summary") or "In progress"
             files = f" [files: {', '.join(last['files_modified'][:6])}]" if last.get("files_modified") else ""
             briefing.append(f"LAST: [{model} {started}] {summary}{files}")
+            # Surface failed attempts & unresolved work concisely (0 bytes when empty)
+            recent_failed = []
+            for s in reversed(completed_sessions):
+                for item in s.get("failed_attempts", []):
+                    if item and item not in recent_failed:
+                        recent_failed.append(item)
+                if len(recent_failed) >= 4:
+                    break
+            if recent_failed:
+                briefing.append(f"FAILED[DO NOT REPEAT]: {'; '.join(recent_failed[:4])}")
+            unresolved_items = last.get("unresolved", [])[:4]
+            if unresolved_items:
+                briefing.append(f"UNRESOLVED: {'; '.join(unresolved_items)}")
 
         briefing.append(
             "RULES: Work from NEXT | Respect LOCKS | `strand_check_drift` before arch/dep/git edits | "
@@ -168,6 +181,8 @@ class OnboardingGate:
             "ended_at": None,
             "summary": "",
             "work_done": [],
+            "failed_attempts": [],
+            "unresolved": [],
             "decisions_made": [],
             "files_modified": [],
             "diff_stat": "",
@@ -189,11 +204,13 @@ class OnboardingGate:
         work_done: Optional[list] = None,
         files_modified: Optional[list] = None,
         auto_capture: bool = True,
+        failed_attempts: Optional[list] = None,
+        unresolved: Optional[list] = None,
     ) -> dict:
         """
         End a session and log what was accomplished.
-        When auto_capture=True, fills missing summary/files/work_done from
-        a deterministic zero-token Git + task delta computed OUTSIDE the lock.
+        When auto_capture=True, fills missing summary/files/work_done/unresolved
+        from a deterministic zero-token Git + task delta computed OUTSIDE the lock.
         """
         # Read target session outside the write lock to avoid blocking other agents during git subprocesses
         sess_data = self.store.read_sessions()
@@ -205,7 +222,7 @@ class OnboardingGate:
         need_capture = (
             auto_capture
             and not already_ended
-            and (not summary or not files_modified or not work_done)
+            and (not summary or not files_modified or not work_done or not unresolved)
         )
         delta = (
             capture_session_delta(self.store, baseline=target.get("baseline"))
@@ -231,6 +248,14 @@ class OnboardingGate:
                         s["files_modified"] = list(files_modified)
                     elif not was_ended or not s.get("files_modified"):
                         s["files_modified"] = list(delta.get("files_modified", s.get("files_modified", [])))
+                    if failed_attempts:
+                        s["failed_attempts"] = list(failed_attempts)
+                    else:
+                        s.setdefault("failed_attempts", [])
+                    if unresolved:
+                        s["unresolved"] = list(unresolved)
+                    elif not was_ended or not s.get("unresolved"):
+                        s["unresolved"] = list(delta.get("unresolved", s.get("unresolved", [])))
                     if delta.get("diff_stat"):
                         s["diff_stat"] = str(delta["diff_stat"])
                     return s
