@@ -1100,16 +1100,29 @@ class DriftDetector:
                         ),
                     })
 
-        # 3. Blast-radius check: verify caller-supplied Serena refs for staleness, else approximate local regex scan
-        if referencing_paths is not None:
-            effective_refs = referencing_paths
-            caller_source = "serena_lsp"
+        # 3. Blast-radius check: caller-supplied Serena refs, optional STRAND_SERENA_CMD bridge, or local regex fallback
+        effective_refs = referencing_paths
+        caller_source = "serena_lsp" if referencing_paths is not None else "none"
+        bridge_error = ""
+        if effective_refs is None and operation in ("rename", "replace", "delete"):
+            try:
+                from .serena_bridge import SerenaBridge
+                bridge = SerenaBridge.from_env(self.store.project_root)
+                if bridge is not None:
+                    with bridge:
+                        effective_refs = bridge.find_referencing_paths(norm_file, norm_symbol)
+                    caller_source = "serena_bridge_lsp"
+            except Exception as exc:
+                bridge_error = str(exc)
+                effective_refs = None
+
+        if effective_refs is not None:
             stale_refs = []
             verified_count = 0
-            if isinstance(referencing_paths, (list, tuple)):
+            if isinstance(effective_refs, (list, tuple)):
                 leaf = norm_symbol.split(".")[-1].strip()
                 leaf_pat = re.compile(rf"\b{re.escape(leaf)}\b") if leaf else None
-                for ref in referencing_paths:
+                for ref in effective_refs:
                     rn = self._canonical_rel(str(ref))
                     rpath = self.store.project_root / rn
                     if not rpath.is_file():
@@ -1126,15 +1139,15 @@ class DriftDetector:
                     result["warnings"].append({
                         "type": "stale_caller_reference",
                         "message": (
-                            f"⚠️ Caller-supplied LSP reference(s) appear missing or stale on disk: "
+                            f"⚠️ LSP reference(s) appear missing or stale on disk: "
                             f"{', '.join(stale_refs[:5])}. Refresh LSP index before trusting."
                         ),
                     })
             result["caller_scan"] = {
-                "source": "serena_lsp",
-                "confidence": "caller_supplied",
-                "complete": "unverified_caller_supplied",
-                "supplied_count": len(referencing_paths) if isinstance(referencing_paths, (list, tuple)) else 0,
+                "source": caller_source,
+                "confidence": "lsp_bridge" if caller_source == "serena_bridge_lsp" else "caller_supplied",
+                "complete": "lsp_bridge" if caller_source == "serena_bridge_lsp" else "unverified_caller_supplied",
+                "supplied_count": len(effective_refs) if isinstance(effective_refs, (list, tuple)) else 0,
                 "verified_on_disk": verified_count,
                 "stale_references": stale_refs,
             }
@@ -1150,6 +1163,8 @@ class DriftDetector:
                 "complete": scan_info["complete"],
                 "note": scan_info["note"],
             }
+            if bridge_error:
+                result["caller_scan"]["serena_fallback_reason"] = bridge_error
             result["warnings"].append({
                 "type": "approximate_caller_scan",
                 "message": (

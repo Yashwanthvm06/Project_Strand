@@ -299,10 +299,32 @@ def run_benchmark(verbose: bool = True) -> dict:
         subprocess.run(["git", "commit", "-m", "restore auth"], cwd=tmp, check=True, capture_output=True)
         t0 = time.perf_counter()
         _record(False, run_ci(tmp, base_ref="HEAD~1", head_ref="HEAD") == 1, time.perf_counter() - t0, "5.14:ci_clean")
-        # 5.15 AI-Zip briefing size check (token overhead)
+        # 5.15 AI-Zip briefing size check (token overhead: polyglot + minimal baseline)
         t0 = time.perf_counter()
         briefing = gate.generate_onboarding()
         _record(False, len(briefing) >= 1800, time.perf_counter() - t0, "5.15:briefing_size")
+
+        # Measure minimal baseline AI-Zip fixture separately from the 5-decision polyglot fixture
+        min_tmp = tempfile.mkdtemp(prefix="strand_min_tok_")
+        try:
+            (Path(min_tmp) / "requirements.txt").write_text("fastapi\npsycopg2-binary\n", encoding="utf-8")
+            (Path(min_tmp) / "auth.py").write_text("def login(u):\n    return bool(u)\n", encoding="utf-8")
+            ms_store = StrandStore(min_tmp)
+            ms_store.initialize()
+            ms_dna = DNAGenerator(ms_store)
+            ms_dna.generate_dna("MinApp", "Minimal baseline", "FastAPI + PostgreSQL")
+            ms_dna.approve_dna()
+            ms_dna.lock_span("auth.py:login")
+            DecisionLock(ms_store).add_decision("Use PostgreSQL", "Primary DB is PostgreSQL, NOT MongoDB or SQLite", "database", locked=True)
+            ms_pt = ProgressTracker(ms_store)
+            m1 = ms_pt.add_milestone("DB", "", ["Schema"])
+            ms_pt.update_task(m1["tasks"][0]["id"], "completed", completed_by="claude")
+            ms_gate = OnboardingGate(ms_store)
+            s_min = ms_gate.start_session("claude")
+            ms_gate.end_session(s_min["id"], summary="Finished DB schema", files_modified=["auth.py"])
+            min_brief = ms_gate.generate_onboarding()
+        finally:
+            shutil.rmtree(min_tmp, ignore_errors=True)
 
         total = tp + fp + tn + fn
         assert total == 100, f"Expected 100 scenarios, got {total}"
@@ -321,6 +343,18 @@ def run_benchmark(verbose: bool = True) -> dict:
             "FPR_pct": round(fpr, 2),
             "FNR_pct": round(fnr, 2),
             "avg_latency_ms": round(avg_ms, 2),
+            "minimal_baseline": {
+                "chars": len(min_brief),
+                "utf8_bytes": len(min_brief.encode("utf-8")),
+                "words": len(min_brief.split()),
+                "est_tokens_div4": max(1, len(min_brief) // 4),
+            },
+            "polyglot_5dec_6span": {
+                "chars": len(briefing),
+                "utf8_bytes": len(briefing.encode("utf-8")),
+                "words": len(briefing.split()),
+                "est_tokens_div4": max(1, len(briefing) // 4),
+            },
             "briefing_chars": len(briefing),
             "approx_tokens": max(1, len(briefing) // 4),
             "mismatches": mismatches,

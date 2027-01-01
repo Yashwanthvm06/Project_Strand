@@ -695,7 +695,11 @@ def test_review_regressions():
         assert b_res["total_scenarios"] == 100
         assert b_res["FP"] == 0 and b_res["FN"] == 0, f"100-scenario benchmark had errors: {b_res}"
 
-        print("✅ All brutal-review regression tests & 100-scenario benchmark passed!")
+        from tests.test_adversarial import run_adversarial_suite, test_serena_mcp_bridge
+        run_adversarial_suite()
+        test_serena_mcp_bridge()
+
+        print("✅ All brutal-review regression, adversarial, Serena bridge & 100-scenario tests passed!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

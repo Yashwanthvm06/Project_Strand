@@ -5,10 +5,11 @@
 **Keep AI coding models aligned on your stack, decisions, and progress when you switch sessions or hit rate limits.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI Tests & 100-Scenario Benchmark](https://github.com/Yashwanthvm06/Project_Strand/actions/workflows/test.yml/badge.svg)](https://github.com/Yashwanthvm06/Project_Strand/actions/workflows/test.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-3776AB.svg)](https://www.python.org/downloads/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-63B950.svg)](https://modelcontextprotocol.io)
 [![Tools](https://img.shields.io/badge/MCP%20Tools-7%20tools-blueviolet.svg)](#under-the-hood-7-tools-7-resources-2-prompts)
-[![Onboarding](https://img.shields.io/badge/AI--Zip-~220%20tok%20baseline-orange.svg)](#ai-zip-onboarding-example)
+[![Onboarding](https://img.shields.io/badge/AI--Zip-~171%20to%20322%20est.%20tok-orange.svg)](#ai-zip-onboarding-example)
 
 > **7 tools · 7 resources · 2 prompts · 100% local & offline (zero API keys, zero vector DB)**
 
@@ -18,15 +19,15 @@
 
 ## ✨ Key Advantages of Strand DNA
 
-- **Cross-Model Continuity in One Call:** Compact `AI-Zip` onboarding (~220-token baseline; scales with locked rules and milestones) gives any incoming model your stack, locked decisions, progress, last completed session, and exact next task.
-- **Explicit Protection Levels (Honest & Transparent):**
-  - **Pre-edit checks** (`strand_check_drift`) warn on decision conflicts and flag competing stack changes, frozen paths, and locked spans.
-  - **Post-edit detection** (`git_audit`) inspects uncommitted edits, dependency manifest diffs, and SHA-256 function/span hashes.
-  - **Commit-time blocking** (`git_hook=True` / `python -m strand.hook install`) installs a local Git `pre-commit` hook that rejects commits touching frozen paths, tampered locked spans, or competing/removed approved dependencies.
+- **Cross-Model Continuity in One Call:** Compact `AI-Zip` onboarding (`687–871 chars / ~171–218 est. tokens` on minimal 1-lock baselines; `1,289 chars / ~322 est. tokens` on our 5-decision / 6-span polyglot fixture using `chars/4`) gives any incoming model your stack, locked decisions, progress, last completed session, and exact next task.
+- **Explicit Enforcement Boundaries (Honest & Transparent):**
+  - **Pre-edit checks** (`strand_check_drift`) detect decision conflicts/uncertain edits and flag `APPROVAL_REQUIRED`, frozen paths, and locked spans (advisory if the agent calls MCP).
+  - **Post-edit detection** (`git_audit`) catches uncommitted edits, dependency manifest diffs, and SHA-256 function/span hashes even if the agent skipped MCP checks.
+  - **Local & CI commit gates** (`git_hook=True` installs local `pre-commit`/`post-commit`; `python -m strand.hook ci` enforces PR/push commit ranges remotely so `--no-verify` bypasses cannot merge when protected by branch rules).
 - **Zero-Token Auto Session Capture:** Captures compact Git + task deltas (`files_modified`, `diff_stat`, newly completed tasks, drift-block counts) with zero raw chat transcripts and zero LLM calls — optional `post-commit` hook captures every commit automatically.
-- **Clean, Zero-Bloat Local Storage:** Stores everything inside `.strand/` as compact JSON + `.json.bak` corruption backups + auto-synced `.strand/STRAND.md` using only Python stdlib + `mcp>=2.0.0`, atomic `os.replace()` writes, and cross-process `.strand.lock` file locking.
+- **Clean, Zero-Bloat Local Storage:** Stores everything inside `.strand/` as compact JSON + 2-generation `.json.bak`/`.json.bak2` corruption backups + auto-synced `.strand/STRAND.md` using only Python stdlib + `mcp>=2.0.0`, atomic `os.replace()` writes, and cross-process `.strand.lock` file locking.
 - **Dependency-Gated Task Planning:** Milestones and tasks support validated `depends_on` DAGs with cycle detection and prerequisite completion gating.
-- **Function/Span Locking + Caller Blast-Radius Gate:** Python `ast` + JS/TS/Go/Rust/Java lexer span hashing, plus a `symbol_change` gate with automatic local caller scanning (or Serena LSP `referencing_paths`) and frozen-zone checks.
+- **Function/Span Locking + Caller Blast-Radius Gate:** Python `ast` + JS/TS/Go/Rust/Java lexer span hashing, plus `symbol_change` supporting **caller-supplied** Serena LSP refs, an optional **`STRAND_SERENA_CMD` stdio MCP bridge**, or an approximate regex fallback (`complete=False`/labeled approximate).
 - **A2A-Compatible Handoff Envelopes:** Exports and validates structured `strand.a2a.handoff/v1` `AgentCard` + `Task`/`Artifact` bundles (`TextPart` + `DataPart` with SHA-256 integrity digest and optional `STRAND_HANDOFF_SECRET` HMAC-SHA256 signing).
 - **Offline Synonym Search & Global Rules:** Weighted keyword/synonym search across decisions, tasks, stack, guidelines, and sessions, plus optional cross-project rules in `~/.strand/global_dna.json`.
 
@@ -87,6 +88,12 @@ Configure your MCP client (**Claude Desktop / Cursor / Windsurf / Antigravity `~
 ### Option C: Docker (`ghcr.io`)
 ```bash
 docker run -i --rm -v "${PWD}:/workspace" ghcr.io/yashwanthvm06/strand-dna:latest
+```
+
+### Optional: Connect Serena LSP Bridge Automatically
+```bash
+# Optional: point Strand directly to a Serena MCP stdio server for automatic LSP span locking & caller lookups
+export STRAND_SERENA_CMD="uvx --from git+https://github.com/oraios/serena serena start-mcp-server --context ide-assistant --project {root}"
 ```
 
 ### Optional: Install Git Enforcement, Auto-Capture & CI Guard
@@ -162,8 +169,9 @@ your-project/.strand/          strand/
                                ├── progress.py       # Milestones, depends_on DAG, completion gate
                                ├── capture.py        # Zero-token Git + task delta capture
                                ├── onboarding.py     # AI-Zip briefing + blockers + Global DNA
-                               ├── drift.py          # Pre/post-edit, symbol_change & git_audit checks
-                               ├── hook.py           # Git pre-commit & post-commit CLI
+                               ├── drift.py           # Pre/post-edit, symbol_change & git_audit checks
+                               ├── serena_bridge.py   # Optional stdio MCP client for Serena LSP
+                               ├── hook.py            # Git pre-commit, post-commit & CI range CLI
                                ├── a2a.py            # A2A AgentCard & handoff artifact adapter
                                └── server.py         # Lazy DI container, 7 tools, 7 resources, 2 prompts
 ```
@@ -174,6 +182,8 @@ your-project/.strand/          strand/
 
 ```bash
 python test_strand.py
+python tests/test_adversarial.py
+python benchmarks/run_benchmark.py
 python examples/cross_model_demo.py
 npx @modelcontextprotocol/inspector python -m strand --project-root /path/to/your/project
 ```

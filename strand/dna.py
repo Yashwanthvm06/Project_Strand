@@ -364,16 +364,31 @@ class DNAGenerator:
             snippet = symbol_body.rstrip()
             used_resolver = resolver or "serena_lsp"
         else:
-            root_resolved = self.store.project_root.resolve()
-            target = (root_resolved / rel_path).resolve()
+            fetched: Optional[Tuple[str, str]] = None
             try:
-                target.relative_to(root_resolved)
-            except ValueError:
-                raise ValueError(f"Path escapes project root: {rel_path}")
-            if not target.is_file():
-                raise ValueError(f"File not found: {rel_path}")
-            snippet = self._extract_span_text(target, symbol)
-            used_resolver = resolver or "ast_lexer"
+                from .serena_bridge import SerenaBridge
+                bridge = SerenaBridge.from_env(self.store.project_root)
+                if bridge is not None:
+                    with bridge:
+                        fetched = bridge.find_symbol_body(rel_path, symbol)
+            except Exception:
+                fetched = None
+
+            if fetched is not None:
+                snippet, fetched_kind = fetched
+                symbol_kind = symbol_kind or fetched_kind
+                used_resolver = resolver or "serena_bridge_lsp"
+            else:
+                root_resolved = self.store.project_root.resolve()
+                target = (root_resolved / rel_path).resolve()
+                try:
+                    target.relative_to(root_resolved)
+                except ValueError:
+                    raise ValueError(f"Path escapes project root: {rel_path}")
+                if not target.is_file():
+                    raise ValueError(f"File not found: {rel_path}")
+                snippet = self._extract_span_text(target, symbol)
+                used_resolver = resolver or "ast_lexer"
 
         digest = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
         canon_digest = self._canonical_sha256(snippet)
