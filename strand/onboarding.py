@@ -132,7 +132,10 @@ class OnboardingGate:
             if s.get("ended_at") is not None or bool(s.get("summary"))
         ]
         if completed_sessions:
-            last = completed_sessions[-1]
+            last = max(
+                completed_sessions,
+                key=lambda s: s.get("ended_at") or s.get("started_at") or "",
+            )
             model = last.get("model", "Unknown")
             started = last.get("started_at", "")[:16]
             summary = last.get("summary") or "In progress"
