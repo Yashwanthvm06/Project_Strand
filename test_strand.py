@@ -673,7 +673,7 @@ def test_review_regressions():
         assert "utils.py" in ended_truth.get("deleted_files", [])
         assert len(ended_truth["git_verified_files"]) >= 25, "Must NOT silently truncate >20 changed files"
 
-        # 11. Run repeatable cross-model benchmark demo
+        # 11. Run repeatable cross-model benchmark demo & 100-scenario benchmark
         from examples.cross_model_demo import run_demo
         demo_metrics = run_demo(verbose=False)
         assert demo_metrics["final_progress"] == 100.0
@@ -681,7 +681,21 @@ def test_review_regressions():
         assert demo_metrics["tampered_commit_blocked"] is True
         assert demo_metrics["false_positive_allowed"] is True
 
-        print("✅ All brutal-review regression tests passed!")
+        # Decision history, stale LSP check, and consistent approval_required
+        assert len(dec.get_history()) >= 3
+        stale_sym = DriftDetector(store).check_symbol_change(
+            "silent_edit.py", "x", operation="replace", referencing_paths=["missing_caller.py"], intent="Switch DB to SQLite"
+        )
+        assert stale_sym["caller_scan"]["complete"] == "unverified_caller_supplied"
+        assert "missing_caller.py" in stale_sym["caller_scan"]["stale_references"]
+        assert stale_sym["approval_required"] is True, "Decision conflict in symbol_change must set approval_required=True"
+
+        from benchmarks.run_benchmark import run_benchmark
+        b_res = run_benchmark(verbose=False)
+        assert b_res["total_scenarios"] == 100
+        assert b_res["FP"] == 0 and b_res["FN"] == 0, f"100-scenario benchmark had errors: {b_res}"
+
+        print("✅ All brutal-review regression tests & 100-scenario benchmark passed!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -724,6 +738,11 @@ def test_mcp_server_tools():
             assert not win_fc.is_error
             win_sc = await srv.mcp.call_tool("strand_check_drift", {"action_type": "symbol_change", "action_description": r"D:\repo\app.py:Auth.login:replace"})
             assert not win_sc.is_error
+            sym_conflict = await srv.mcp.call_tool(
+                "strand_check_drift",
+                {"action_type": "symbol_change", "action_description": json.dumps({"filepath": "db.py", "name_path": "init", "operation": "replace", "intent": "Switch DB to MongoDB"})},
+            )
+            assert "APPROVAL_REQUIRED:" in str(sym_conflict)
             assert not (await srv.mcp.call_tool("strand_drift_log", {"limit": 5})).is_error
             for uri in [
                 "strand://project/dna",

@@ -1,0 +1,36 @@
+# Copy to .github/workflows/strand-guard.yml in any repository using Strand DNA
+# Enforces Strand locks, frozen paths, and locked code spans even if local
+# Git pre-commit hooks were bypassed with `git commit --no-verify`.
+name: Strand DNA CI Governance Guard
+
+on:
+  pull_request:
+    branches: ["main", "master"]
+  push:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
+
+jobs:
+  strand-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Strand DNA
+        run: python -m pip install --upgrade pip && pip install strand-dna
+
+      - name: Run CI Governance Audit
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python -m strand.hook ci --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}"
+          else
+            python -m strand.hook ci --base "${{ github.event.before }}" --head "${{ github.sha }}"
+          fi

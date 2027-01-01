@@ -174,13 +174,58 @@ def run(project_root: str, strict: bool = False) -> int:
     return 0
 
 
+def run_ci(
+    project_root: str,
+    base_ref: str = "",
+    head_ref: str = "HEAD",
+    strict: bool = False,
+    allow_governance_updates: bool = False,
+) -> int:
+    """Execute CI commit-range governance audit (catches --no-verify local hook bypasses)."""
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    store = StrandStore(project_root)
+    if not store.is_initialized():
+        return 0
+
+    detector = DriftDetector(store)
+    result = detector.audit_git_range(
+        base_ref=base_ref,
+        head_ref=head_ref,
+        allow_governance_updates=allow_governance_updates,
+    )
+    for warn in result.get("warnings", []):
+        print(f"[strand-ci] WARN: {warn['message']}", file=sys.stderr)
+    for block in result.get("blocks", []):
+        print(f"[strand-ci] BLOCK: {block['message']}", file=sys.stderr)
+
+    if not result.get("allowed", True):
+        print("[strand-ci] Push/PR blocked by Strand DNA CI governance.", file=sys.stderr)
+        return 1
+    if strict and result.get("warnings"):
+        print("[strand-ci] Push/PR blocked by Strand DNA (--strict warnings).", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="strand-hook", description="Strand DNA Git Hook")
-    parser.add_argument("command", choices=["install", "uninstall", "run", "status"])
+    parser = argparse.ArgumentParser(prog="strand-hook", description="Strand DNA Git Hook & CI Guard")
+    parser.add_argument("command", choices=["install", "uninstall", "run", "status", "ci"])
     parser.add_argument("--root", default=os.getcwd(), help="Project root path")
     parser.add_argument("--strict", action="store_true", help="Block on warnings as well")
     parser.add_argument("--force", action="store_true", help="Overwrite existing hook")
     parser.add_argument("--post-commit", action="store_true", help="Also install zero-token post-commit auto-capture")
+    parser.add_argument("--base", default="", help="CI base commit/ref for 'ci' range audit")
+    parser.add_argument("--head", default="HEAD", help="CI head commit/ref for 'ci' range audit")
+    parser.add_argument(
+        "--allow-governance-updates",
+        action="store_true",
+        help="Allow deliberate .strand/ lock/decision changes in CI audit",
+    )
     args = parser.parse_args()
 
     if args.command == "install":
@@ -193,6 +238,16 @@ def main() -> None:
         print(status(args.root))
     elif args.command == "run":
         sys.exit(run(args.root, strict=args.strict))
+    elif args.command == "ci":
+        sys.exit(
+            run_ci(
+                args.root,
+                base_ref=args.base,
+                head_ref=args.head,
+                strict=args.strict,
+                allow_governance_updates=args.allow_governance_updates,
+            )
+        )
 
 
 if __name__ == "__main__":

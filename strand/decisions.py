@@ -67,6 +67,16 @@ class DecisionLock:
 
         def _mut(data: dict) -> dict:
             data["decisions"].append(decision)
+            hist = data.setdefault("history", [])
+            hist.append({
+                "action": "lock" if locked else "add",
+                "decision_id": decision["id"],
+                "title": title,
+                "reason": reason,
+                "timestamp": decision["created_at"],
+            })
+            if len(hist) > 200:
+                data["history"] = hist[-200:]
             return decision
 
         return self.store.update_decisions(_mut)
@@ -78,6 +88,16 @@ class DecisionLock:
                 if dec["id"] == decision_id:
                     dec["locked"] = True
                     dec["locked_at"] = datetime.now().isoformat()
+                    hist = data.setdefault("history", [])
+                    hist.append({
+                        "action": "lock",
+                        "decision_id": decision_id,
+                        "title": dec["title"],
+                        "reason": dec.get("reason", ""),
+                        "timestamp": dec["locked_at"],
+                    })
+                    if len(hist) > 200:
+                        data["history"] = hist[-200:]
                     return dec
             raise ValueError(f"Decision not found: {decision_id}")
 
@@ -90,6 +110,16 @@ class DecisionLock:
                 if dec["id"] == decision_id:
                     dec["locked"] = False
                     dec["locked_at"] = None
+                    hist = data.setdefault("history", [])
+                    hist.append({
+                        "action": "unlock",
+                        "decision_id": decision_id,
+                        "title": dec["title"],
+                        "reason": dec.get("reason", ""),
+                        "timestamp": datetime.now().isoformat(),
+                    })
+                    if len(hist) > 200:
+                        data["history"] = hist[-200:]
                     return dec
             raise ValueError(f"Decision not found: {decision_id}")
 
@@ -98,13 +128,27 @@ class DecisionLock:
     def remove_decision(self, decision_id: str) -> dict:
         """Remove a decision entirely."""
         def _mut(data: dict) -> dict:
-            original_len = len(data["decisions"])
-            data["decisions"] = [d for d in data["decisions"] if d["id"] != decision_id]
-            if len(data["decisions"]) == original_len:
+            removed_dec = next((d for d in data["decisions"] if d["id"] == decision_id), None)
+            if removed_dec is None:
                 raise ValueError(f"Decision not found: {decision_id}")
+            data["decisions"] = [d for d in data["decisions"] if d["id"] != decision_id]
+            hist = data.setdefault("history", [])
+            hist.append({
+                "action": "remove",
+                "decision_id": decision_id,
+                "title": removed_dec.get("title", ""),
+                "reason": removed_dec.get("reason", ""),
+                "timestamp": datetime.now().isoformat(),
+            })
+            if len(hist) > 200:
+                data["history"] = hist[-200:]
             return {"removed": decision_id}
 
         return self.store.update_decisions(_mut)
+
+    def get_history(self, limit: int = 50) -> List[dict]:
+        """Return append-only decision lock/unlock/remove audit history."""
+        return list(self.store.read_decisions().get("history", []))[-limit:]
 
     def list_decisions(
         self,
@@ -192,7 +236,8 @@ class DecisionLock:
         "bypass", "bypassing", "disable", "disabling", "change", "changing",
         "rewrite", "rewriting", "abandon", "abandoning", "ditch", "ditching",
         "substitute", "substituting", "deprecate", "deprecating", "instead",
-        "without", "versus",
+        "without", "versus", "rip", "port", "porting", "move", "moving",
+        "phase", "phasing", "stop", "adopt", "adopting", "introduce",
     })
 
     _COMPATIBLE_VERBS = frozenset({
@@ -202,7 +247,8 @@ class DecisionLock:
         "logging", "log", "metrics", "index", "indexing", "backup",
         "inspect", "document", "docs", "test", "testing", "verify",
         "verifying", "healthcheck", "paginate", "pagination", "seed",
-        "seeding", "pool", "pooling",
+        "seeding", "pool", "pooling", "add", "adding", "create",
+        "build", "implement", "format", "clean", "refactor", "optimize",
     })
 
     # Nouns indicating the action operates ON a subcomponent rather than replacing the locked tech
@@ -214,6 +260,11 @@ class DecisionLock:
         "doc", "docs", "documentation", "test", "tests", "fixture",
         "fixtures", "query", "queries", "index", "indexes", "indices",
         "seed", "seeding", "healthcheck", "script", "scripts",
+        "component", "components", "spinner", "button", "page", "pages",
+        "route", "routes", "endpoint", "endpoints", "docstring",
+        "docstrings", "comment", "comments", "helper", "helpers",
+        "type", "types", "interface", "interfaces", "serializer",
+        "validator", "loading", "response",
     })
     _STRUCTURAL_SUBCOMPONENTS = frozenset({
         "schema", "schemas", "config", "configs", "configuration",
@@ -301,9 +352,23 @@ class DecisionLock:
 
     @staticmethod
     def _extract_tokens(text: str, min_len: int = 3) -> set:
-        """Extract normalized word tokens, keeping 3-letter tech terms and dotted/hyphenated names."""
+        """Extract normalized word tokens, keeping 3-letter tech terms, phrases, and dotted/hyphenated names."""
+        low = text.lower()
+        for phrase, canon in (
+            ("tailwind css", "tailwindcss"),
+            ("drizzle orm", "drizzle"),
+            ("django orm", "django"),
+            ("tortoise orm", "tortoise"),
+            ("peewee orm", "peewee"),
+            ("apollo server", "apollo"),
+            ("session cookie", "cookie"),
+            ("session cookies", "cookies"),
+            ("server side", "session"),
+        ):
+            if phrase in low:
+                low = low.replace(phrase, canon)
         tokens = set()
-        for raw in text.lower().split():
+        for raw in low.split():
             cleaned = raw.strip(".,:;!?()[]{}\"'`/_")
             if len(cleaned) >= min_len and all(c.isalnum() or c in ".-" for c in cleaned):
                 tokens.add(cleaned)
@@ -386,6 +451,43 @@ class DecisionLock:
         if saw_operational:
             return "operational_subcomponent"
         return "direct_target"
+
+    def check_stack_conflict(self, proposed_action: str, stack_items: List[str]) -> List[dict]:
+        """Detect competing-cluster swaps against an approved project tech_stack."""
+        if not stack_items:
+            return []
+        stack_tokens = self._extract_tokens(" ".join(str(x) for x in stack_items), min_len=2)
+        stack_concepts = self._extract_concepts(stack_tokens)
+        if not stack_concepts:
+            return []
+        proposed_words = self._extract_tokens(proposed_action, min_len=2)
+        proposed_concepts = self._extract_concepts(proposed_words)
+        conflicts = []
+        for a_concept in sorted(stack_concepts):
+            cluster_info = self._CONCEPT_TO_CLUSTER.get(a_concept)
+            if not cluster_info:
+                continue
+            _, cluster_members = cluster_info
+            for p_concept in sorted(proposed_concepts):
+                if p_concept != a_concept and p_concept in cluster_members:
+                    # Skip harmless subcomponent mentions (e.g. 'PostgreSQL analytics/dashboard')
+                    p_terms = {
+                        t for t, c in self._CONCEPT_ALIASES.items()
+                        if c == p_concept and t in proposed_words
+                    }
+                    if p_terms and self._classify_target_role(proposed_action, list(p_terms)) == "operational_subcomponent":
+                        continue
+                    conflicts.append({
+                        "decision_id": f"stack:{a_concept}",
+                        "decision_title": f"Approved stack uses {a_concept}",
+                        "decision_category": "stack",
+                        "classification": "conflict",
+                        "confidence": "high",
+                        "reason": f"{p_concept} conflicts with approved stack {a_concept}",
+                        "needs_approval": True,
+                        "severity": "high",
+                    })
+        return conflicts
 
     def check_violation(
         self,

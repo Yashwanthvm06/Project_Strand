@@ -555,6 +555,8 @@ def strand_check_drift(
         result = _c.drift.check_file_change("general", action_description)
 
     lines = ["SAFE" if result.get("allowed", True) else "BLOCKED"]
+    if result.get("approval_required") and result.get("allowed", True):
+        lines.append("APPROVAL_REQUIRED: Decision conflict or uncertain impact requires user confirmation.")
     for block in result.get("blocks", []):
         lines.append(f"BLOCK: {block['message']}")
     for warn in result.get("warnings", []):

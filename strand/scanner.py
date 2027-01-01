@@ -155,6 +155,11 @@ class ProjectScanner:
         "knex": "Knex.js",
         "objection": "Objection.js",
         "psycopg2": "PostgreSQL",
+        "psycopg2-binary": "PostgreSQL",
+        "psycopg": "PostgreSQL",
+        "asyncpg": "PostgreSQL",
+        "aiosqlite": "SQLite",
+        "mariadb": "MySQL",
         "pymongo": "MongoDB",
         "motor": "MongoDB",
         "tortoise-orm": "Tortoise ORM",
@@ -166,6 +171,22 @@ class ProjectScanner:
         "dynamodb": "DynamoDB",
         "cassandra-driver": "Cassandra",
         "neo4j": "Neo4j",
+    }
+
+    TOOL_DEPS = {
+        "tailwindcss": "Tailwind CSS",
+        "bootstrap": "Bootstrap",
+        "bulma": "Bulma",
+        "jest": "Jest",
+        "vitest": "Vitest",
+        "mocha": "Mocha",
+        "pytest": "Pytest",
+        "playwright": "Playwright",
+        "cypress": "Cypress",
+        "eslint": "ESLint",
+        "prettier": "Prettier",
+        "webpack": "Webpack",
+        "vite": "Vite",
     }
 
     # ── Directories to always skip ───────────────────────────────────
@@ -270,6 +291,8 @@ class ProjectScanner:
                 result["frameworks"].append(self.FRAMEWORK_DEPS[dep_lower])
             if dep_lower in self.DB_INDICATORS:
                 result["databases"].append(self.DB_INDICATORS[dep_lower])
+            if dep_lower in self.TOOL_DEPS:
+                result["tools"].append(self.TOOL_DEPS[dep_lower])
 
         # Detect project metadata
         if pkg.get("name"):
@@ -302,6 +325,9 @@ class ProjectScanner:
                     for key, db in self.DB_INDICATORS.items():
                         if key == dep_lower:
                             result["databases"].append(db)
+                    for key, tool in self.TOOL_DEPS.items():
+                        if key == dep_lower:
+                            result["tools"].append(tool)
         except IOError:
             pass
 

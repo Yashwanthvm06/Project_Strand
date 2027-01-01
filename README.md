@@ -89,11 +89,12 @@ Configure your MCP client (**Claude Desktop / Cursor / Windsurf / Antigravity `~
 docker run -i --rm -v "${PWD}:/workspace" ghcr.io/yashwanthvm06/strand-dna:latest
 ```
 
-### Optional: Install Git Enforcement & Auto-Capture Hooks
+### Optional: Install Git Enforcement, Auto-Capture & CI Guard
 ```bash
 python -m strand.hook install --root /path/to/your/project --post-commit
+python -m strand.hook ci --root /path/to/your/project --base origin/main --head HEAD
 ```
-Or ask your AI to run `strand_setup(..., git_hook=True)`.
+See [`examples/strand-guard.yml`](examples/strand-guard.yml) for a drop-in GitHub Actions workflow that catches `--no-verify` hook bypasses on pull requests. Or ask your AI to run `strand_setup(..., git_hook=True)`.
 
 ---
 

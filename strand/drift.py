@@ -40,6 +40,22 @@ class DriftDetector:
         self.store = store
         self.decisions = DecisionLock(store)
 
+    @staticmethod
+    def _finalize_approval(result: dict) -> dict:
+        """Keep approval_required and approval_reasons consistent across all drift checks."""
+        reasons = [b.get("message", "") for b in result.get("blocks", []) if b.get("message")]
+        for w in result.get("warnings", []):
+            if w.get("needs_approval") or w.get("type") in (
+                "locked_decision_conflict",
+                "uncertain_decision_conflict",
+            ):
+                w["needs_approval"] = True
+                if w.get("message"):
+                    reasons.append(w["message"])
+        result["approval_required"] = bool(reasons)
+        result["approval_reasons"] = reasons
+        return result
+
     def _canonical_rel(self, filepath: str) -> str:
         """Resolve absolute or '..'-containing paths relative to project_root."""
         if filepath == "general":
@@ -105,6 +121,7 @@ class DriftDetector:
                     "decision_title": v["decision_title"],
                     "confidence": v.get("confidence", "medium"),
                     "reason": v.get("reason", ""),
+                    "needs_approval": True,
                     "message": (
                         f"This change may conflict with locked decision: "
                         f"{v['decision_title']} ({v.get('reason', '')})"
@@ -116,6 +133,7 @@ class DriftDetector:
                 "decision_id": u["decision_id"],
                 "decision_title": u["decision_title"],
                 "confidence": u.get("confidence", "medium"),
+                "needs_approval": True,
                 "message": (
                     f"⚠️ Uncertain impact on '{u['decision_title']}': {u.get('reason', '')}"
                 ),
@@ -169,6 +187,8 @@ class DriftDetector:
             result["warnings"].extend(span_check.get("warnings", []))
             if not span_check.get("allowed", True):
                 result["allowed"] = False
+
+        self._finalize_approval(result)
 
         # Log the event
         if log_event:
@@ -246,6 +266,26 @@ class DriftDetector:
                     })
                     result["allowed"] = False
 
+                # Also check against locked decisions (e.g. 'NOT MongoDB', SQLite vs PostgreSQL)
+                raw_pkg = package_name.strip().lower()
+                if raw_pkg.startswith("@"):
+                    pkg_parts = raw_pkg.split("@")
+                    base_pkg = "@" + pkg_parts[1] if len(pkg_parts) >= 2 else raw_pkg
+                else:
+                    base_pkg = re.split(r"[=<>~!\[\s;@]", raw_pkg, maxsplit=1)[0]
+                dep_viol = self.decisions.check_violation(f"add dependency {base_pkg}")
+                for v in dep_viol.get("violations", []):
+                    if v.get("classification") == "conflict":
+                        result["blocks"].append({
+                            "type": "decision_dependency_conflict",
+                            "decision_id": v["decision_id"],
+                            "message": (
+                                f"🚫 BLOCKED: '{package_name}' conflicts with locked decision "
+                                f"'{v['decision_title']}' ({v.get('reason', '')})."
+                            ),
+                        })
+                        result["allowed"] = False
+
             elif action == "remove":
                 deps_map = dna.get("tech_stack", {}).get("dependencies", {})
                 if ecosystem:
@@ -262,6 +302,8 @@ class DriftDetector:
                         ),
                     })
                     result["allowed"] = False
+
+        self._finalize_approval(result)
 
         if log_event:
             severity = "info"
@@ -296,22 +338,33 @@ class DriftDetector:
             "blocks": [],
         }
 
-        # Check all locked decisions (architecture, pattern, stack, database, api, etc.)
+        # Check all locked decisions AND approved tech stack concepts
         all_locked = self.decisions.list_decisions(locked_only=True)
+        stack_conflicts = []
+        if dna.get("approved_by_user"):
+            tech = dna.get("tech_stack", {})
+            stack_items = (
+                tech.get("languages", [])
+                + tech.get("frameworks", [])
+                + tech.get("databases", [])
+                + tech.get("tools", [])
+            )
+            stack_conflicts = self.decisions.check_stack_conflict(description, stack_items)
 
-        if all_locked:
+        if all_locked or stack_conflicts:
             violation = self.decisions.check_violation(description, "architecture")
             result["related_decisions"] = violation.get("related_decisions", [])
             result["uncertain_decisions"] = violation.get("uncertain_decisions", [])
-            if violation["has_violations"]:
+            combined_violations = list(violation.get("violations", [])) + stack_conflicts
+            if combined_violations:
                 result["blocks"].append({
                     "type": "architecture_violation",
                     "message": (
                         f"🚫 BLOCKED: This architectural change conflicts "
-                        f"with {violation['violation_count']} locked decision(s)."
+                        f"with {len(combined_violations)} locked rule(s)."
                     ),
                     "conflicting_decisions": [
-                        v["decision_title"] for v in violation["violations"]
+                        v["decision_title"] for v in combined_violations
                     ],
                 })
                 result["allowed"] = False
@@ -322,6 +375,7 @@ class DriftDetector:
                         "decision_id": u["decision_id"],
                         "decision_title": u["decision_title"],
                         "confidence": u.get("confidence", "medium"),
+                        "needs_approval": True,
                         "message": f"⚠️ Uncertain impact on '{u['decision_title']}': {u.get('reason', '')}",
                     })
             else:
@@ -343,12 +397,192 @@ class DriftDetector:
                 ),
             })
 
+        self._finalize_approval(result)
         severity = "critical" if result["blocks"] else "warning"
         self._log_drift_event("architecture_change", result, severity)
 
         return result
 
-    # ── Git-Aware Drift Audit ────────────────────────────────────────
+    # ── Git & CI-Range Drift Audit ───────────────────────────────────
+
+    def audit_git_range(
+        self,
+        base_ref: str = "",
+        head_ref: str = "HEAD",
+        allow_governance_updates: bool = False,
+    ) -> dict:
+        """
+        CI-side commit-range governance audit (catches edits committed with --no-verify).
+        Inspects committed diffs between base_ref..head_ref AND verifies locked_spans on head_ref.
+        """
+        root = str(self.store.project_root)
+        result = {
+            "is_git_repo": False,
+            "allowed": True,
+            "base_ref": base_ref,
+            "head_ref": head_ref,
+            "modified_files": [],
+            "warnings": [],
+            "blocks": [],
+        }
+        try:
+            rev = subprocess.run(
+                ["git", "rev-parse", "--verify", head_ref],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            result["warnings"].append({"type": "git_unavailable", "message": "⚠️ Git CLI not available."})
+            return result
+        if rev.returncode != 0:
+            result["warnings"].append({"type": "not_a_git_repo", "message": "⚠️ Not a Git repo or invalid head_ref."})
+            return result
+
+        result["is_git_repo"] = True
+        resolved_base = base_ref
+        if not resolved_base:
+            p1 = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{head_ref}~1"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            if p1.returncode == 0:
+                resolved_base = f"{head_ref}~1"
+
+        if resolved_base:
+            diff_cmd = ["git", "diff", "--name-status", f"{resolved_base}..{head_ref}"]
+        else:
+            diff_cmd = ["git", "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", head_ref]
+        proc = subprocess.run(
+            diff_cmd,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        raw_lines = proc.stdout.splitlines() if proc.returncode == 0 else []
+
+        if resolved_base and not allow_governance_updates:
+            result["blocks"].extend(
+                self._check_git_ref_strand_tamper(root, raw_lines, resolved_base, head_ref)
+            )
+
+        changed_files = []
+        deleted_files = set()
+        for line in raw_lines:
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            st_code = parts[0].strip()
+            if st_code.startswith(("R", "C")) and len(parts) >= 3:
+                old_p = _norm_rel(parts[1].strip('"'))
+                new_p = _norm_rel(parts[2].strip('"'))
+                if st_code.startswith("R") and not old_p.lower().startswith(".strand"):
+                    changed_files.append(old_p)
+                    deleted_files.add(old_p)
+                if not new_p.lower().startswith(".strand"):
+                    changed_files.append(new_p)
+            else:
+                p = _norm_rel(parts[-1].strip('"'))
+                if not p.lower().startswith(".strand"):
+                    changed_files.append(p)
+                    if st_code.startswith("D"):
+                        deleted_files.add(p)
+
+        result["modified_files"] = changed_files
+        for filepath in changed_files:
+            fc = self.check_file_change(filepath, "ci_range_audit commit edit", log_event=False)
+            result["warnings"].extend(fc.get("warnings", []))
+            result["blocks"].extend(b for b in fc.get("blocks", []) if b.get("type") == "frozen_path")
+
+        # Check manifest diffs over the commit range
+        dep_files = [
+            f for f in changed_files
+            if Path(f).name in ("package.json", "requirements.txt", "pyproject.toml")
+        ]
+        for dep_file in dep_files:
+            if resolved_base:
+                dcmd = ["git", "diff", "--unified=0", f"{resolved_base}..{head_ref}", "--", dep_file]
+            else:
+                dcmd = ["git", "show", "--unified=0", "--format=", head_ref, "--", dep_file]
+            dproc = subprocess.run(
+                dcmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5
+            )
+            if dproc.returncode == 0:
+                self._audit_manifest_diff_lines(Path(dep_file).name, dproc.stdout.splitlines(), result)
+
+        # Verify all locked spans directly from git show <head_ref>:<rel>
+        span_check = self.check_span_locks(
+            from_index=True,
+            deleted_paths=deleted_files,
+            git_ref=head_ref,
+        )
+        seen_b = {(b.get("type"), b.get("message")) for b in result["blocks"]}
+        for b in span_check.get("blocks", []):
+            key = (b.get("type"), b.get("message"))
+            if key not in seen_b:
+                result["blocks"].append(b)
+                seen_b.add(key)
+        result["warnings"].extend(span_check.get("warnings", []))
+
+        if result["blocks"]:
+            result["allowed"] = False
+        self._finalize_approval(result)
+        severity = "critical" if result["blocks"] else ("warning" if result["warnings"] else "info")
+        self._log_drift_event("ci_range_audit", result, severity)
+        return result
+
+    def _audit_manifest_diff_lines(self, fname: str, diff_lines: list, result: dict) -> None:
+        ecosystem = "node" if fname == "package.json" else "python"
+        removed_pkgs = set()
+        added_pkgs = []
+        for diff_line in diff_lines:
+            if diff_line.startswith("---") or diff_line.startswith("+++"):
+                continue
+            is_add = diff_line.startswith("+")
+            is_rem = diff_line.startswith("-")
+            if not (is_add or is_rem):
+                continue
+            raw = diff_line[1:].strip()
+            pkg_name = None
+            if fname == "package.json":
+                m = re.match(r'^"([^"]+)":\s*"', raw)
+                if m and m.group(1) not in ("name", "version", "description", "scripts"):
+                    pkg_name = m.group(1)
+            elif fname == "pyproject.toml":
+                m = re.match(r'^["\']([A-Za-z0-9_.\-]+)', raw)
+                if m:
+                    pkg_name = m.group(1)
+            else:
+                if raw and not raw.startswith("#"):
+                    pkg_name = re.split(r"[=<>~!\[ ]", raw)[0].strip()
+
+            if pkg_name:
+                if is_rem:
+                    removed_pkgs.add(pkg_name)
+                else:
+                    added_pkgs.append(pkg_name)
+
+        for pkg_name in added_pkgs:
+            if pkg_name not in removed_pkgs:
+                dc = self.check_dependency_change("add", pkg_name, ecosystem, log_event=False)
+                result["warnings"].extend(dc.get("warnings", []))
+                result["blocks"].extend(dc.get("blocks", []))
+
+        for pkg_name in (removed_pkgs - set(added_pkgs)):
+            dc = self.check_dependency_change("remove", pkg_name, ecosystem, log_event=False)
+            result["warnings"].extend(dc.get("warnings", []))
+            result["blocks"].extend(dc.get("blocks", []))
 
     def audit_git_changes(self, staged_only: bool = False) -> dict:
         """
@@ -561,7 +795,6 @@ class DriftDetector:
 
     def _check_staged_strand_tamper(self, root: str, staged_lines: list) -> list:
         """Block commits that delete/corrupt .strand/ locks or decisions compared to HEAD."""
-        blocks = []
         head_proc = subprocess.run(
             ["git", "rev-parse", "--verify", "HEAD"],
             cwd=root,
@@ -572,10 +805,16 @@ class DriftDetector:
             timeout=5,
         )
         if head_proc.returncode != 0:
-            return blocks
+            return []
+        return self._check_git_ref_strand_tamper(root, staged_lines, "HEAD", "")
 
+    def _check_git_ref_strand_tamper(
+        self, root: str, diff_lines: list, base_ref: str, target_ref: str
+    ) -> list:
+        """Compare base_ref vs target_ref ('' = staged index) for .strand/ governance lock tampering."""
+        blocks = []
         guarded = {".strand/project_dna.json", ".strand/decisions.json"}
-        for line in staged_lines:
+        for line in diff_lines:
             parts = line.split("\t")
             if len(parts) < 2:
                 continue
@@ -591,7 +830,7 @@ class DriftDetector:
                 if rel.lower() not in guarded:
                     continue
                 head_show = subprocess.run(
-                    ["git", "show", f"HEAD:{rel}"],
+                    ["git", "show", f"{base_ref}:{rel}"],
                     cwd=root,
                     capture_output=True,
                     text=True,
@@ -604,11 +843,12 @@ class DriftDetector:
                 if is_deleted:
                     blocks.append({
                         "type": "governance_tamper",
-                        "message": f"🚫 BLOCKED: Staged deletion of '{rel}' removes Strand governance state.",
+                        "message": f"🚫 BLOCKED: Deletion of '{rel}' removes Strand governance state.",
                     })
                     continue
+                idx_spec = f"{target_ref}:{rel}" if target_ref else f":{rel}"
                 idx_show = subprocess.run(
-                    ["git", "show", f":{rel}"],
+                    ["git", "show", idx_spec],
                     cwd=root,
                     capture_output=True,
                     text=True,
@@ -619,7 +859,7 @@ class DriftDetector:
                 if idx_show.returncode != 0:
                     blocks.append({
                         "type": "governance_tamper",
-                        "message": f"🚫 BLOCKED: Unable to read staged '{rel}' for governance verification.",
+                        "message": f"🚫 BLOCKED: Unable to read '{rel}' for governance verification.",
                     })
                     continue
                 try:
@@ -628,7 +868,7 @@ class DriftDetector:
                 except json.JSONDecodeError:
                     blocks.append({
                         "type": "governance_tamper",
-                        "message": f"🚫 BLOCKED: Staged '{rel}' is invalid JSON.",
+                        "message": f"🚫 BLOCKED: '{rel}' is invalid JSON.",
                     })
                     continue
 
@@ -636,7 +876,7 @@ class DriftDetector:
                     if old_obj.get("approved_by_user") and not new_obj.get("approved_by_user"):
                         blocks.append({
                             "type": "governance_tamper",
-                            "message": "🚫 BLOCKED: Staged '.strand/project_dna.json' clears approved_by_user.",
+                            "message": "🚫 BLOCKED: '.strand/project_dna.json' clears approved_by_user.",
                         })
                     old_f = {_norm_rel(p) for p in old_obj.get("frozen_paths", []) if isinstance(p, str)}
                     new_f = {_norm_rel(p) for p in new_obj.get("frozen_paths", []) if isinstance(p, str)}
@@ -650,8 +890,8 @@ class DriftDetector:
                         blocks.append({
                             "type": "governance_tamper",
                             "message": (
-                                f"🚫 BLOCKED: Staged '.strand/project_dna.json' removes frozen_paths: {', '.join(dropped_f)}. "
-                                "Human approval required (git commit --no-verify) to commit deliberate lock removal."
+                                f"🚫 BLOCKED: '.strand/project_dna.json' removes frozen_paths: {', '.join(dropped_f)}. "
+                                "User-approved override required for deliberate lock removal."
                             ),
                         })
                     old_s = {
@@ -669,8 +909,8 @@ class DriftDetector:
                         blocks.append({
                             "type": "governance_tamper",
                             "message": (
-                                f"🚫 BLOCKED: Staged '.strand/project_dna.json' alters locked_spans: {', '.join(dropped_s)}. "
-                                "Human approval required (git commit --no-verify) to commit deliberate lock removal."
+                                f"🚫 BLOCKED: '.strand/project_dna.json' alters locked_spans: {', '.join(dropped_s)}. "
+                                "User-approved override required for deliberate lock removal."
                             ),
                         })
                 elif rel.lower().endswith("decisions.json"):
@@ -689,8 +929,8 @@ class DriftDetector:
                         blocks.append({
                             "type": "governance_tamper",
                             "message": (
-                                f"🚫 BLOCKED: Staged '.strand/decisions.json' unlocks or deletes locked decisions: {', '.join(dropped_d)}. "
-                                "Human approval required (git commit --no-verify) to commit deliberate unlock."
+                                f"🚫 BLOCKED: '.strand/decisions.json' unlocks or deletes locked decisions: {', '.join(dropped_d)}. "
+                                "User-approved override required for deliberate unlock."
                             ),
                         })
         return blocks
@@ -700,6 +940,7 @@ class DriftDetector:
         target_path: Optional[str] = None,
         from_index: bool = False,
         deleted_paths: Optional[set] = None,
+        git_ref: str = "",
     ) -> dict:
         """Verify SHA-256 hashes of locked functions/spans (disk or git index)."""
         from .dna import DNAGenerator
@@ -736,8 +977,9 @@ class DriftDetector:
                         "message": f"🚫 BLOCKED: Staged deletion or rename of '{span['path']}' removes locked span '{span['symbol']}'.",
                     })
                     continue
+                obj_spec = f"{git_ref}:{rel}" if git_ref else f":{rel}"
                 show_proc = subprocess.run(
-                    ["git", "show", f":{rel}"],
+                    ["git", "show", obj_spec],
                     cwd=root,
                     capture_output=True,
                     text=True,
@@ -858,14 +1100,43 @@ class DriftDetector:
                         ),
                     })
 
-        # 3. Blast-radius check: use Serena referencing_paths when passed, else approximate local regex scan
+        # 3. Blast-radius check: verify caller-supplied Serena refs for staleness, else approximate local regex scan
         if referencing_paths is not None:
             effective_refs = referencing_paths
             caller_source = "serena_lsp"
+            stale_refs = []
+            verified_count = 0
+            if isinstance(referencing_paths, (list, tuple)):
+                leaf = norm_symbol.split(".")[-1].strip()
+                leaf_pat = re.compile(rf"\b{re.escape(leaf)}\b") if leaf else None
+                for ref in referencing_paths:
+                    rn = self._canonical_rel(str(ref))
+                    rpath = self.store.project_root / rn
+                    if not rpath.is_file():
+                        stale_refs.append(rn)
+                    else:
+                        verified_count += 1
+                        if leaf_pat:
+                            try:
+                                if not leaf_pat.search(rpath.read_text(encoding="utf-8", errors="ignore")):
+                                    stale_refs.append(rn)
+                            except OSError:
+                                stale_refs.append(rn)
+                if stale_refs:
+                    result["warnings"].append({
+                        "type": "stale_caller_reference",
+                        "message": (
+                            f"⚠️ Caller-supplied LSP reference(s) appear missing or stale on disk: "
+                            f"{', '.join(stale_refs[:5])}. Refresh LSP index before trusting."
+                        ),
+                    })
             result["caller_scan"] = {
                 "source": "serena_lsp",
-                "confidence": "semantic_lsp",
-                "complete": True,
+                "confidence": "caller_supplied",
+                "complete": "unverified_caller_supplied",
+                "supplied_count": len(referencing_paths) if isinstance(referencing_paths, (list, tuple)) else 0,
+                "verified_on_disk": verified_count,
+                "stale_references": stale_refs,
             }
         elif operation in ("rename", "replace", "delete"):
             scan_info = self._find_local_callers(norm_symbol, exclude_rel=norm_file)
@@ -934,7 +1205,17 @@ class DriftDetector:
                 "type": "locked_decision_conflict",
                 "decision_id": v["decision_id"],
                 "confidence": v.get("confidence", "medium"),
-                "message": f"⚠️ May conflict with locked decision: {v['decision_title']}",
+                "needs_approval": True,
+                "message": f"⚠️ May conflict with locked decision: {v['decision_title']} ({v.get('reason', '')})",
+            })
+        for u in result["uncertain_decisions"]:
+            result["warnings"].append({
+                "type": "uncertain_decision_conflict",
+                "decision_id": u["decision_id"],
+                "decision_title": u["decision_title"],
+                "confidence": u.get("confidence", "medium"),
+                "needs_approval": True,
+                "message": f"⚠️ Uncertain decision impact on '{u['decision_title']}': {u.get('reason', '')}",
             })
 
         related_tasks = self._find_related_tasks(norm_file, norm_symbol)
@@ -943,7 +1224,7 @@ class DriftDetector:
 
         if result["blocks"]:
             result["allowed"] = False
-        result["approval_required"] = bool(result["blocks"])
+        self._finalize_approval(result)
         severity = "critical" if result["blocks"] else ("warning" if result["warnings"] else "info")
         self._log_drift_event("symbol_change", result, severity)
         return result
