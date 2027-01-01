@@ -1,0 +1,6 @@
+# Copy to .github/CODEOWNERS (and enable "Require review from Code Owners"
+# + branch protection on main) so automated agents cannot weaken Strand's
+# lock state or remove CI enforcement checks without human approval.
+/.strand/ @replace-with-your-github-handle
+/.github/workflows/strand-guard.yml @replace-with-your-github-handle
+/.github/CODEOWNERS @replace-with-your-github-handle

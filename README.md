@@ -2,7 +2,7 @@
 
 # 🧬 Strand DNA
 
-**Keep AI coding models aligned on your stack, decisions, and progress when you switch sessions or hit rate limits.**
+**Infrastructure that makes AI project decisions persistent, violations detectable, and protected changes enforceable across model switches.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI Tests & 100-Scenario Benchmark](https://github.com/Yashwanthvm06/Project_Strand/actions/workflows/test.yml/badge.svg)](https://github.com/Yashwanthvm06/Project_Strand/actions/workflows/test.yml)
@@ -20,10 +20,11 @@
 ## ✨ Key Advantages of Strand DNA
 
 - **Cross-Model Continuity in One Call:** Compact `AI-Zip` onboarding (`687–871 chars / ~171–218 est. tokens` on minimal 1-lock baselines; `1,289 chars / ~322 est. tokens` on our 5-decision / 6-span polyglot fixture using `chars/4`) gives any incoming model your stack, locked decisions, progress, last completed session, and exact next task.
-- **Explicit Enforcement Boundaries (Honest & Transparent):**
-  - **Pre-edit checks** (`strand_check_drift`) detect decision conflicts/uncertain edits and flag `APPROVAL_REQUIRED`, frozen paths, and locked spans (advisory if the agent calls MCP).
-  - **Post-edit detection** (`git_audit`) catches uncommitted edits, dependency manifest diffs, and SHA-256 function/span hashes even if the agent skipped MCP checks.
-  - **Local & CI commit gates** (`git_hook=True` installs local `pre-commit`/`post-commit`; `python -m strand.hook ci` enforces PR/push commit ranges remotely so `--no-verify` bypasses cannot merge when protected by branch rules).
+- **Explicit 3-Tier Enforcement Model (Honest Trust Boundaries):**
+  - **Advisory (MCP pre-edit checks):** `strand_check_drift` warns on decision conflicts, uncertain edits, and `APPROVAL_REQUIRED` impact — relies on the AI invoking and obeying MCP (not a local filesystem sandbox).
+  - **Local Enforcement (`pre-commit` + `git_audit`):** `git_hook=True` / `python -m strand.hook install` blocks normal `git commit` calls touching `frozen_paths`, altered SHA-256 `locked_spans`, competing/removed approved dependencies, or stripped `.strand/` locks (and `git_audit` detects silent working-tree edits). Local hooks can still be bypassed via `--no-verify` if an agent has shell access.
+  - **Remote Enforcement (CI + Branch Protection + CODEOWNERS):** `python -m strand.hook ci` ([`examples/strand-guard.yml`](examples/strand-guard.yml)) rejects PR/push commit ranges that bypassed `--no-verify`, while [`examples/CODEOWNERS`](examples/CODEOWNERS) + branch rules protect `.strand/` and workflows from unauthorized modification.
+  - **Span lock scope:** SHA-256 span hashing verifies that a protected function itself was not altered or removed; pair with tests and review to catch duplicate shadow implementations placed elsewhere.
 - **Zero-Token Auto Session Capture:** Captures compact Git + task deltas (`files_modified`, `diff_stat`, newly completed tasks, drift-block counts) with zero raw chat transcripts and zero LLM calls — optional `post-commit` hook captures every commit automatically.
 - **Clean, Zero-Bloat Local Storage:** Stores everything inside `.strand/` as compact JSON + 2-generation `.json.bak`/`.json.bak2` corruption backups + auto-synced `.strand/STRAND.md` using only Python stdlib + `mcp>=2.0.0`, atomic `os.replace()` writes, and cross-process `.strand.lock` file locking.
 - **Dependency-Gated Task Planning:** Milestones and tasks support validated `depends_on` DAGs with cycle detection and prerequisite completion gating.
@@ -101,7 +102,7 @@ export STRAND_SERENA_CMD="uvx --from git+https://github.com/oraios/serena serena
 python -m strand.hook install --root /path/to/your/project --post-commit
 python -m strand.hook ci --root /path/to/your/project --base origin/main --head HEAD
 ```
-See [`examples/strand-guard.yml`](examples/strand-guard.yml) for a drop-in GitHub Actions workflow that catches `--no-verify` hook bypasses on pull requests. Or ask your AI to run `strand_setup(..., git_hook=True)`.
+See [`examples/strand-guard.yml`](examples/strand-guard.yml) for a drop-in GitHub Actions workflow that catches `--no-verify` hook bypasses on pull requests, and [`examples/CODEOWNERS`](examples/CODEOWNERS) to require human approval for edits to `.strand/` or the guard workflow. Or ask your AI to run `strand_setup(..., git_hook=True)`.
 
 ---
 
