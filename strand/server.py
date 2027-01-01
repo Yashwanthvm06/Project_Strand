@@ -7,9 +7,11 @@ from datetime import datetime
 import json
 import os
 import sys
-from typing import Optional
+from typing import Literal, Optional, Union
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import AcceptedElicitation, Context, MCPServer
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import BaseModel, Field
 
 from . import __version__
 
@@ -98,10 +100,71 @@ def _compact_json(data: dict) -> str:
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
 
 
-def _not_initialized_err() -> str:
-    return (
+def _tool_ok(text: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)], isError=False)
+
+
+def _tool_err(text: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
+
+
+def _not_initialized_err() -> CallToolResult:
+    return _tool_err(
         f"ERR: No .strand/ initialized at '{_c.store.project_root}'. "
         "Pass --project-root <repo> (or set STRAND_PROJECT_ROOT), or call strand_setup first."
+    )
+
+
+def _split_list_arg(raw: Union[list[str], str]) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return [x.strip() for x in str(raw).split(",") if x.strip()] if raw else []
+
+
+class _ConfirmHumanApproval(BaseModel):
+    confirm: bool = Field(
+        default=False,
+        description="Set true only if the human explicitly approves unlocking or unfreezing.",
+    )
+
+
+async def _require_human_confirmation(
+    ctx: Optional[Context],
+    prompt_msg: str,
+    cli_cmd: str,
+) -> Optional[CallToolResult]:
+    """Fail-closed human confirmation via MCP elicitation; directs non-elicitation clients to interactive CLI."""
+    if ctx is None:
+        return _tool_err(f"ERR: Human confirmation required. Run interactively via CLI: `{cli_cmd}`.")
+    try:
+        res = await ctx.elicit(message=prompt_msg, schema=_ConfirmHumanApproval)
+    except Exception:
+        return _tool_err(
+            f"ERR: Human confirmation via MCP elicitation is unavailable; run interactively via CLI: `{cli_cmd}`."
+        )
+    if isinstance(res, AcceptedElicitation) and getattr(res, "data", None) and getattr(res.data, "confirm", False) is True:
+        return None
+    return _tool_err("ERR: User declined or cancelled human confirmation.")
+
+
+def _status_line() -> str:
+    dna = _c.dna.get_dna()
+    prog = _c.progress.get_progress()
+    locked_count = len(_c.decisions.list_decisions(locked_only=True))
+    total_decisions = len(_c.decisions.list_decisions())
+    next_task_obj = _c.progress.get_next_task()
+    next_task = next_task_obj["title"] if next_task_obj else "none"
+    total_ms = len(prog["milestones"])
+    completed_ms = sum(1 for ms in prog["milestones"] if ms["status"] == "completed")
+    pct = prog.get("overall_progress", 0)
+    return (
+        f"PROJECT:{dna.get('project_name', 'Unknown')} | "
+        f"PROGRESS:{pct:.1f}% ({completed_ms}/{total_ms} ms) | "
+        f"PHASE:{dna.get('current_phase') or 'active'} | "
+        f"LOCKS:{locked_count}/{total_decisions} | "
+        f"SESSIONS:{dna.get('ai_sessions_count', 0)} | "
+        f"APPROVED:{'Yes' if dna.get('approved_by_user') else 'No'} | "
+        f"NEXT:{next_task}"
     )
 
 
@@ -119,22 +182,30 @@ def _has_span_colon(raw: str) -> bool:
     return ":" in tail
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Setup Strand DNA",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
 def strand_setup(
-    project_name: str = "",
-    problem_statement: str = "",
-    proposed_solution: str = "",
-    rescan: bool = False,
-    auto_rules: bool = False,
-    git_hook: bool = False,
-) -> str:
+    project_name: str = Field("", description="Project name stored in DNA."),
+    problem_statement: str = Field("", description="Problem statement the project solves."),
+    proposed_solution: str = Field("", description="Approved high-level solution approach."),
+    rescan: bool = Field(False, description="Rescan existing initialized repo instead of creating DNA."),
+    auto_rules: bool = Field(False, description="Write mandatory onboarding snippet to CLAUDE.md/.cursorrules/AGENTS.md/GEMINI.md."),
+    git_hook: bool = Field(False, description="Install local pre-commit & post-commit Git hooks."),
+) -> CallToolResult:
     """Initialize Strand DNA or rescan stack/structure (git_hook=True installs pre-commit enforcement)."""
     if rescan:
         if not _c.store.is_initialized():
             return _not_initialized_err()
         dna = _c.dna.rescan()
         ts = dna["tech_stack"]
-        return (
+        return _tool_ok(
             f"OK rescan | lang={','.join(ts['languages'])} | "
             f"fw={','.join(ts['frameworks'])} | db={','.join(ts['databases'])} | "
             f"tools={','.join(ts['tools'])}"
@@ -152,17 +223,19 @@ def strand_setup(
         except (RuntimeError, FileExistsError):
             hook_installed = False
     ts = dna["tech_stack"]
-    return _compact_json(
-        {
-            "status": "initialized",
-            "project": dna["project_name"],
-            "lang": ts["languages"],
-            "fw": ts["frameworks"],
-            "db": ts["databases"],
-            "tools": ts["tools"],
-            "rules_written": rules_written,
-            "git_hook": hook_installed,
-        }
+    return _tool_ok(
+        _compact_json(
+            {
+                "status": "initialized",
+                "project": dna["project_name"],
+                "lang": ts["languages"],
+                "fw": ts["frameworks"],
+                "db": ts["databases"],
+                "tools": ts["tools"],
+                "rules_written": rules_written,
+                "git_hook": hook_installed,
+            }
+        )
     )
 
 
@@ -196,46 +269,40 @@ def _parse_checkpoint_arg(raw: str) -> Optional[dict]:
     return out
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Manage AI Session & Handoff",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+)
 def strand_session(
-    action: str = "start",
-    model_name: str = "unknown",
-    session_id: str = "",
-    summary: str = "",
-    work_done: str = "",
-    files_modified: str = "",
-    failed_attempts: str = "",
-    unresolved: str = "",
-    checkpoint: str = "",
-) -> str:
-    """Manage sessions: action=start|end|switch|handoff|ingest_handoff|status. Comma-separated work_done/files_modified/failed_attempts/unresolved; optional checkpoint JSON."""
+    action: Literal["start", "end", "switch", "handoff", "ingest_handoff", "status"] = Field(
+        "start", description="Session lifecycle operation."
+    ),
+    model_name: str = Field("unknown", description="Current or target model name (e.g. claude, gemini, gpt)."),
+    session_id: str = Field("", description="Session ID (auto-detects latest active session when omitted)."),
+    summary: str = Field("", description="Session summary (or 'a2a' / A2A JSON payload for handoff/ingest_handoff)."),
+    work_done: Union[list[str], str] = Field("", description="Completed items as array or comma-separated text."),
+    files_modified: Union[list[str], str] = Field("", description="Modified paths as array or comma-separated text."),
+    failed_attempts: Union[list[str], str] = Field("", description="Failed approaches not to repeat."),
+    unresolved: Union[list[str], str] = Field("", description="Unresolved items remaining."),
+    checkpoint: str = Field("", description="Optional structured checkpoint JSON or 'done=...; rem=...; tests_run=false'."),
+) -> CallToolResult:
+    """Manage sessions: action=start|end|switch|handoff|ingest_handoff|status."""
     if not _c.store.is_initialized():
         return _not_initialized_err()
 
     if action == "start":
         session = _c.onboarding.start_session(model_name)
-        return f"SESSION:{session['id']}\n{_c.onboarding.generate_onboarding(exclude_session_id=session['id'])}"
+        return _tool_ok(
+            f"SESSION:{session['id']}\n{_c.onboarding.generate_onboarding(exclude_session_id=session['id'])}"
+        )
 
     if action == "status":
-        dna = _c.dna.get_dna()
-        prog = _c.progress.get_progress()
-        locked_count = len(_c.decisions.list_decisions(locked_only=True))
-        total_decisions = len(_c.decisions.list_decisions())
-        next_task_obj = _c.progress.get_next_task()
-        next_task = next_task_obj["title"] if next_task_obj else "none"
-        total_ms = len(prog["milestones"])
-        completed_ms = sum(1 for ms in prog["milestones"] if ms["status"] == "completed")
-        pct = prog.get("overall_progress", 0)
-
-        return (
-            f"PROJECT:{dna.get('project_name', 'Unknown')} | "
-            f"PROGRESS:{pct:.1f}% ({completed_ms}/{total_ms} ms) | "
-            f"PHASE:{dna.get('current_phase') or 'active'} | "
-            f"LOCKS:{locked_count}/{total_decisions} | "
-            f"SESSIONS:{dna.get('ai_sessions_count', 0)} | "
-            f"APPROVED:{'Yes' if dna.get('approved_by_user') else 'No'} | "
-            f"NEXT:{next_task}"
-        )
+        return _tool_ok(_status_line())
 
     if action == "end":
         if not session_id:
@@ -245,14 +312,14 @@ def strand_session(
                 if s.get("ended_at") is None and s.get("model") != "git-post-commit"
             ]
             if not active:
-                return "ERR: No active un-ended session. Pass session_id from action='start'."
+                return _tool_err("ERR: No active un-ended session. Pass session_id from action='start'.")
             session_id = active[-1]["id"]
         try:
             cp_dict = _parse_checkpoint_arg(checkpoint)
-            work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
-            files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
-            failed_list = [x.strip() for x in failed_attempts.split(",") if x.strip()] if failed_attempts else []
-            unresolved_list = [x.strip() for x in unresolved.split(",") if x.strip()] if unresolved else []
+            work_list = _split_list_arg(work_done)
+            files_list = _split_list_arg(files_modified)
+            failed_list = _split_list_arg(failed_attempts)
+            unresolved_list = _split_list_arg(unresolved)
             session = _c.onboarding.end_session(
                 session_id,
                 summary,
@@ -263,20 +330,20 @@ def strand_session(
                 unresolved=unresolved_list or None,
                 checkpoint=cp_dict,
             )
-            return (
+            return _tool_ok(
                 f"OK session ended ({session['id']}): {session['summary']} "
                 f"[{len(session['work_done'])} items, {len(session['files_modified'])} files]"
             )
         except (ValueError, json.JSONDecodeError) as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
     if action == "switch":
         try:
             cp_dict = _parse_checkpoint_arg(checkpoint)
-            work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
-            files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
-            failed_list = [x.strip() for x in failed_attempts.split(",") if x.strip()] if failed_attempts else []
-            unresolved_list = [x.strip() for x in unresolved.split(",") if x.strip()] if unresolved else []
+            work_list = _split_list_arg(work_done)
+            files_list = _split_list_arg(files_modified)
+            failed_list = _split_list_arg(failed_attempts)
+            unresolved_list = _split_list_arg(unresolved)
             want_a2a = summary.strip().lower() == "a2a"
             res = _c.onboarding.switch_session(
                 target_model=model_name,
@@ -291,20 +358,20 @@ def strand_session(
             )
             if want_a2a:
                 from .a2a import export_handoff_artifact
-                return _compact_json(export_handoff_artifact(_c.store, target_model=res["target_model"]))
+                return _tool_ok(_compact_json(export_handoff_artifact(_c.store, target_model=res["target_model"])))
             closed = res["closed_session"]
-            return (
+            return _tool_ok(
                 f"SWITCHED:{closed['id']} -> {res['target_model']} "
                 f"[{len(closed['work_done'])} items, {len(closed['files_modified'])} files]\n"
                 f"{res['next_onboarding']}"
             )
         except (ValueError, json.JSONDecodeError) as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
     if action == "handoff":
         if summary.strip().lower() == "a2a":
             from .a2a import export_handoff_artifact
-            return _compact_json(export_handoff_artifact(_c.store, target_model=model_name))
+            return _tool_ok(_compact_json(export_handoff_artifact(_c.store, target_model=model_name)))
         dna = _c.dna.get_dna()
         parts = [f"HANDOFF: {dna.get('project_name', 'Unknown')}"]
         sess_list = _c.store.read_sessions().get("sessions", [])
@@ -335,43 +402,55 @@ def strand_session(
             parts.append(f"GUIDELINES:{'; '.join(dna['guidelines'])}")
         if dna.get("constraints"):
             parts.append(f"CONSTRAINTS:{'; '.join(dna['constraints'])}")
-        return "\n".join(parts)
+        return _tool_ok("\n".join(parts))
 
     if action == "ingest_handoff":
         from .a2a import ingest_handoff_artifact
         try:
             payload = json.loads(summary)
         except (json.JSONDecodeError, TypeError):
-            return "ERR: Pass valid A2A handoff JSON in 'summary'."
+            return _tool_err("ERR: Pass valid A2A handoff JSON in 'summary'.")
         res = ingest_handoff_artifact(_c.store, payload, incoming_model=model_name)
-        return _compact_json(res)
+        return _tool_ok(_compact_json(res))
 
-    return "ERR: action must be start|end|switch|handoff|ingest_handoff|status"
+    return _tool_err("ERR: action must be start|end|switch|handoff|ingest_handoff|status")
 
 
-@mcp.tool()
-def strand_dna(
-    action: str = "get",
-    section: str = "",
-    value: str = "",
-    full: bool = False,
-    confirm_user_approved: bool = False,
-) -> str:
-    """Manage DNA: action=get|approve|update|add_guideline|add_constraint|freeze|unfreeze|global_rule|search. unfreeze requires confirm_user_approved=True."""
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Manage Project DNA & Span Locks",
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+)
+async def strand_dna(
+    action: Literal[
+        "get", "approve", "update", "add_guideline", "add_constraint",
+        "freeze", "unfreeze", "global_rule", "search",
+    ] = Field("get", description="DNA management operation."),
+    section: str = Field("", description="Dotted DNA field path for update (e.g. 'architecture.pattern')."),
+    value: str = Field("", description="Value, file/span spec ('file.py:symbol'), or search query."),
+    full: bool = Field(False, description="Return full DNA JSON on action='get'."),
+    confirm_user_approved: bool = Field(False, description="Deprecated; unfreeze uses interactive MCP elicitation or CLI."),
+    ctx: Optional[Context] = None,
+) -> CallToolResult:
+    """Manage DNA: action=get|approve|update|add_guideline|add_constraint|freeze|unfreeze|global_rule|search."""
     if not _c.store.is_initialized():
         return _not_initialized_err()
 
     if action == "get":
         data = _c.dna.get_dna() if full else _c.dna.get_compact_dna()
-        return _compact_json(data)
+        return _tool_ok(_compact_json(data))
 
     if action == "approve":
         dna = _c.dna.approve_dna()
-        return f"OK DNA approved ({dna.get('approved_at')})."
+        return _tool_ok(f"OK DNA approved ({dna.get('approved_at')}).")
 
     if action == "update":
         if not section:
-            return "ERR: Provide 'section' and 'value'."
+            return _tool_err("ERR: Provide 'section' and 'value'.")
         parts = section.split(".")
         updates = {}
         current = updates
@@ -386,116 +465,143 @@ def strand_dna(
                 current = current[part]
         try:
             _c.dna.update_dna(updates)
-            return f"OK updated {section}."
+            return _tool_ok(f"OK updated {section}.")
         except ValueError as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
     if action == "add_guideline":
         if not value:
-            return "ERR: Provide guideline in 'value'."
+            return _tool_err("ERR: Provide guideline in 'value'.")
         _c.dna.add_guideline(value)
-        return f"OK guideline added: {value}"
+        return _tool_ok(f"OK guideline added: {value}")
 
     if action == "add_constraint":
         if not value:
-            return "ERR: Provide constraint in 'value'."
+            return _tool_err("ERR: Provide constraint in 'value'.")
         _c.dna.add_constraint(value)
-        return f"OK constraint added: {value}"
+        return _tool_ok(f"OK constraint added: {value}")
 
     if action == "freeze":
         if not value:
-            return "ERR: Provide file/folder path or 'file.py:func' span in 'value'."
+            return _tool_err("ERR: Provide file/folder path or 'file.py:func' span in 'value'.")
         try:
             if _has_span_colon(value):
                 entry = _c.dna.lock_span(value)
-                return f"LOCKED_SPAN: {entry['path']}:{entry['symbol']} ({entry['sha256'][:12]})"
+                return _tool_ok(f"LOCKED_SPAN: {entry['path']}:{entry['symbol']} ({entry['sha256'][:12]})")
             _c.dna.freeze_path(value)
-            return f"FROZEN: {value}"
+            return _tool_ok(f"FROZEN: {value}")
         except ValueError as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
     if action == "unfreeze":
         if not value:
-            return "ERR: Provide file/folder path or 'file.py:func' span in 'value'."
-        if not confirm_user_approved:
-            return "ERR: Unfreezing requires explicit user approval (set confirm_user_approved=True)."
+            return _tool_err("ERR: Provide file/folder path or 'file.py:func' span in 'value'.")
+        err_res = await _require_human_confirmation(
+            ctx,
+            f"Confirm human approval to unfreeze/unlock protected target '{value}'?",
+            f"python -m strand unfreeze {value} --project-root \"{_c.store.project_root}\"",
+        )
+        if err_res is not None:
+            return err_res
         try:
             if _has_span_colon(value):
                 _c.dna.unlock_span(value)
                 _c.drift._log_drift_event(
                     "span_unlock",
-                    {"allowed": True, "filepath": value, "warnings": [{"type": "span_unlock", "message": f"Unlocked span '{value}' with user approval."}]},
+                    {"allowed": True, "filepath": value, "warnings": [{"type": "span_unlock", "message": f"Unlocked span '{value}' via human confirmation."}]},
                     "warning",
                 )
-                return f"UNLOCKED_SPAN: {value}"
+                return _tool_ok(f"UNLOCKED_SPAN: {value}")
             _c.dna.unfreeze_path(value)
             _c.drift._log_drift_event(
                 "path_unfreeze",
-                {"allowed": True, "filepath": value, "warnings": [{"type": "path_unfreeze", "message": f"Unfroze path '{value}' with user approval."}]},
+                {"allowed": True, "filepath": value, "warnings": [{"type": "path_unfreeze", "message": f"Unfroze path '{value}' via human confirmation."}]},
                 "warning",
             )
-            return f"UNFROZEN: {value}"
+            return _tool_ok(f"UNFROZEN: {value}")
         except ValueError as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
     if action == "global_rule":
         if not value:
-            return "ERR: Provide rule text in 'value'."
+            return _tool_err("ERR: Provide rule text in 'value'.")
         try:
             rules = _c.dna.add_global_rule(value)
-            return f"OK global rule saved ({len(rules)} total)."
+            return _tool_ok(f"OK global rule saved ({len(rules)} total).")
         except ValueError as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
     if action == "search":
         if not value:
-            return "ERR: Provide search query in 'value'."
+            return _tool_err("ERR: Provide search query in 'value'.")
         hits = _c.dna.search_memory(value)
         if not hits:
-            return "No matches found."
-        return "\n".join(f"[{h['type']}] {h['match']}" for h in hits)
+            return _tool_ok("No matches found.")
+        return _tool_ok("\n".join(f"[{h['type']}] {h['match']}" for h in hits))
 
-    return "ERR: action must be get|approve|update|add_guideline|add_constraint|freeze|unfreeze|global_rule|search"
+    return _tool_err("ERR: action must be get|approve|update|add_guideline|add_constraint|freeze|unfreeze|global_rule|search")
 
 
-@mcp.tool()
-def strand_decisions(
-    action: str = "list",
-    title: str = "",
-    description: str = "",
-    category: str = "",
-    reason: str = "",
-    decision_id: str = "",
-    locked_only: bool = False,
-    confirm_user_approved: bool = False,
-) -> str:
-    """Manage locked decisions: action=list|lock|unlock. unlock requires confirm_user_approved=True."""
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Manage Decision Locks",
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+)
+async def strand_decisions(
+    action: Literal["list", "lock", "unlock"] = Field("list", description="Decision operation."),
+    title: str = Field("", description="Short decision title (required for lock)."),
+    description: str = Field("", description="Decision rule/constraint description (required for lock)."),
+    category: str = Field("", description="Category: stack|architecture|pattern|dependency|structure|workflow|convention|api|database|other."),
+    reason: str = Field("", description="Rationale for the decision."),
+    decision_id: str = Field("", description="Decision ID (required for unlock)."),
+    locked_only: bool = Field(False, description="Filter list to locked decisions only."),
+    confirm_user_approved: bool = Field(False, description="Deprecated; unlock uses interactive MCP elicitation or CLI."),
+    deny_packages: Union[list[str], str] = Field("", description="Explicit blocked package names for deterministic checking."),
+    allow_packages: Union[list[str], str] = Field("", description="Explicit allowed package names for this decision."),
+    ctx: Optional[Context] = None,
+) -> CallToolResult:
+    """Manage locked decisions: action=list|lock|unlock. unlock requires MCP human elicitation or interactive CLI."""
     if not _c.store.is_initialized():
         return _not_initialized_err()
 
     if action == "lock":
         if not title or not description:
-            return "ERR: 'title' and 'description' required."
+            return _tool_err("ERR: 'title' and 'description' required.")
         dec = _c.decisions.add_decision(
-            title, description, category or "other", locked=True, reason=reason
+            title,
+            description,
+            category or "other",
+            locked=True,
+            reason=reason,
+            deny_packages=_split_list_arg(deny_packages) or None,
+            allow_packages=_split_list_arg(allow_packages) or None,
         )
-        return f"LOCKED [{dec['id']}] [{dec['category']}] {dec['title']}"
+        return _tool_ok(f"LOCKED [{dec['id']}] [{dec['category']}] {dec['title']}")
 
     if action == "unlock":
         if not decision_id:
-            return "ERR: Provide 'decision_id'."
-        if not confirm_user_approved:
-            return "ERR: Unlocking requires explicit user approval (set confirm_user_approved=True)."
+            return _tool_err("ERR: Provide 'decision_id'.")
+        err_res = await _require_human_confirmation(
+            ctx,
+            f"Confirm human approval to unlock decision '{decision_id}'?",
+            f"python -m strand unlock {decision_id} --project-root \"{_c.store.project_root}\"",
+        )
+        if err_res is not None:
+            return err_res
         try:
             dec = _c.decisions.unlock_decision(decision_id)
             _c.drift._log_drift_event(
                 "decision_unlock",
-                {"allowed": True, "warnings": [{"type": "decision_unlock", "message": f"Unlocked decision '{dec['id']}' ({dec['title']}) with user approval."}]},
+                {"allowed": True, "warnings": [{"type": "decision_unlock", "message": f"Unlocked decision '{dec['id']}' ({dec['title']}) via human confirmation."}]},
                 "warning",
             )
-            return f"UNLOCKED [{dec['id']}] {dec['title']}"
+            return _tool_ok(f"UNLOCKED [{dec['id']}] {dec['title']}")
         except ValueError as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
     if action == "list":
         decisions = _c.decisions.list_decisions(
@@ -503,57 +609,67 @@ def strand_decisions(
             locked_only=locked_only,
         )
         if not decisions:
-            return "No decisions found."
+            return _tool_ok("No decisions found.")
         lines = []
         for dec in decisions:
             tag = "🔒" if dec["locked"] else "🔓"
             lines.append(f"{tag}[{dec['id']}][{dec['category']}] {dec['title']}: {dec['description']}")
-        return "\n".join(lines)
+        return _tool_ok("\n".join(lines))
 
-    return "ERR: action must be list|lock|unlock"
+    return _tool_err("ERR: action must be list|lock|unlock")
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Track Milestones & Tasks",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+)
 def strand_progress(
-    action: str = "report",
-    title: str = "",
-    description: str = "",
-    tasks: str = "",
-    milestone_id: str = "",
-    task_id: str = "",
-    status: str = "",
-    completed_by: str = "",
-    notes: str = "",
-    depends_on: str = "",
-) -> str:
-    """Track progress: action=report|add_milestone|add_task|update_task. depends_on=comma-separated task IDs."""
+    action: Literal["report", "add_milestone", "add_task", "update_task"] = Field(
+        "report", description="Progress tracking action."
+    ),
+    title: str = Field("", description="Milestone or task title."),
+    description: str = Field("", description="Milestone description."),
+    tasks: Union[list[str], str] = Field("", description="Initial tasks for add_milestone (array or CSV)."),
+    milestone_id: str = Field("", description="Parent milestone ID for add_task."),
+    task_id: str = Field("", description="Target task ID for update_task."),
+    status: str = Field("", description="New task status: not_started|in_progress|completed|blocked."),
+    completed_by: str = Field("", description="Model name when marking completed."),
+    notes: str = Field("", description="Task implementation notes."),
+    depends_on: Union[list[str], str] = Field("", description="Prerequisite task IDs (array or CSV)."),
+) -> CallToolResult:
+    """Track progress: action=report|add_milestone|add_task|update_task."""
     if not _c.store.is_initialized():
         return _not_initialized_err()
 
     if action == "report":
-        return _c.progress.get_progress_report(compact=True)
+        return _tool_ok(_c.progress.get_progress_report(compact=True))
 
     if action == "add_milestone":
         if not title:
-            return "ERR: Provide 'title'."
-        task_list = [t.strip() for t in tasks.split(",") if t.strip()] if tasks else []
+            return _tool_err("ERR: Provide 'title'.")
+        task_list = _split_list_arg(tasks)
         ms = _c.progress.add_milestone(title, description, task_list)
         prog = _c.progress.get_progress()
-        return f"OK milestone [{ms['id']}] {ms['title']} ({len(ms['tasks'])} tasks) | {prog['overall_progress']:.1f}%"
+        return _tool_ok(f"OK milestone [{ms['id']}] {ms['title']} ({len(ms['tasks'])} tasks) | {prog['overall_progress']:.1f}%")
 
     if action == "add_task":
         if not milestone_id or not title:
-            return "ERR: Provide 'milestone_id' and 'title'."
+            return _tool_err("ERR: Provide 'milestone_id' and 'title'.")
         try:
-            deps = [d.strip() for d in depends_on.split(",") if d.strip()] if depends_on else None
+            deps = _split_list_arg(depends_on) or None
             task = _c.progress.add_task(milestone_id, title, notes, depends_on=deps)
-            return f"OK task [{task['id']}] {task['title']}"
+            return _tool_ok(f"OK task [{task['id']}] {task['title']}")
         except (ValueError, TypeError) as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
     if action == "update_task":
         if not task_id or not status:
-            return "ERR: Provide 'task_id' and 'status'."
+            return _tool_err("ERR: Provide 'task_id' and 'status'.")
         try:
             task = _c.progress.update_task(
                 task_id,
@@ -562,18 +678,28 @@ def strand_progress(
                 notes=notes if notes else None,
             )
             prog = _c.progress.get_progress()
-            return f"OK [{task['id']}] {task['title']}->{status} | {prog['overall_progress']:.1f}%"
+            return _tool_ok(f"OK [{task['id']}] {task['title']}->{status} | {prog['overall_progress']:.1f}%")
         except (ValueError, TypeError) as e:
-            return f"ERR: {e}"
+            return _tool_err(f"ERR: {e}")
 
-    return "ERR: action must be report|add_milestone|add_task|update_task"
+    return _tool_err("ERR: action must be report|add_milestone|add_task|update_task")
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Check Architectural & Code Drift",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
 def strand_check_drift(
-    action_description: str = "",
-    action_type: str = "general",
-) -> str:
+    action_description: str = Field("", description="Proposed change description, '<add|remove> <pkg>', 'path:desc', or symbol JSON."),
+    action_type: Literal["file_change", "dependency", "architecture", "symbol_change", "git_audit", "general"] = Field(
+        "general", description="Type of drift check to execute."
+    ),
+) -> CallToolResult:
     """Check drift before/after edits: action_type=file_change|dependency|architecture|symbol_change|git_audit|general."""
     if not _c.store.is_initialized():
         return _not_initialized_err()
@@ -587,7 +713,7 @@ def strand_check_drift(
         elif len(parts) == 1 and parts[0]:
             act, package = "add", parts[0]
         else:
-            return "ERR: Provide '<add|remove> <package>'."
+            return _tool_err("ERR: Provide '<add|remove> <package>'.")
         result = _c.drift.check_dependency_change(act, package, ecosystem=None)
     elif action_type == "architecture":
         result = _c.drift.check_architecture_change("modification", action_description)
@@ -601,7 +727,7 @@ def strand_check_drift(
             parsed = None
         if parsed is not None:
             if "filepath" not in parsed or "name_path" not in parsed:
-                return "ERR: JSON symbol_change requires 'filepath' and 'name_path'."
+                return _tool_err("ERR: JSON symbol_change requires 'filepath' and 'name_path'.")
             result = _c.drift.check_symbol_change(
                 filepath=str(parsed["filepath"]),
                 name_path=str(parsed["name_path"]),
@@ -612,7 +738,7 @@ def strand_check_drift(
         else:
             parts = [p.strip() for p in _split_colon_fields(action_description)]
             if len(parts) < 2 or not parts[0] or not parts[1]:
-                return "ERR: Pass JSON {filepath,name_path,operation,referencing_paths} or 'file:symbol[:op]'."
+                return _tool_err("ERR: Pass JSON {filepath,name_path,operation,referencing_paths} or 'file:symbol[:op]'.")
             result = _c.drift.check_symbol_change(
                 filepath=parts[0],
                 name_path=parts[1],
@@ -623,8 +749,12 @@ def strand_check_drift(
         filepath = parts[0].strip()
         desc = parts[1].strip() if len(parts) > 1 else ""
         result = _c.drift.check_file_change(filepath, desc)
-    else:
+    elif action_type == "general":
         result = _c.drift.check_file_change("general", action_description)
+    else:
+        return _tool_err(
+            "ERR: action_type must be file_change|dependency|architecture|symbol_change|git_audit|general"
+        )
 
     lines = ["SAFE" if result.get("allowed", True) else "BLOCKED"]
     if result.get("approval_required") and result.get("allowed", True):
@@ -641,15 +771,25 @@ def strand_check_drift(
         lines.append(f"CALLERS({tag}): {', '.join(result['callers'][:8])}")
     for rt in result.get("related_tasks", []):
         lines.append(f"TASK: [{rt['id']}] {rt['title']} ({rt['status']})")
-    return "\n".join(lines)
+    return _tool_ok("\n".join(lines))
 
 
-@mcp.tool()
-def strand_drift_log(limit: int = 20) -> str:
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Read Drift Log",
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def strand_drift_log(
+    limit: int = Field(20, ge=1, le=100, description="Maximum number of recent drift events to return."),
+) -> CallToolResult:
     """View recent drift blocks and warnings."""
     if not _c.store.is_initialized():
         return _not_initialized_err()
-    return _c.drift.get_drift_summary(limit=max(1, min(limit, 100)))
+    return _tool_ok(_c.drift.get_drift_summary(limit=max(1, min(limit, 100))))
 
 
 @mcp.resource("strand://project/dna")
@@ -735,10 +875,11 @@ def main():
         except Exception:
             pass
 
-    cli_cmds = {"resume", "handoff", "status", "uninstall"}
+    cli_cmds = {"resume", "handoff", "status", "uninstall", "unlock", "unfreeze"}
     if len(sys.argv) > 1 and sys.argv[1] in cli_cmds:
         sub_parser = argparse.ArgumentParser(prog="strand-dna", description="Strand DNA CLI")
         sub_parser.add_argument("cmd", choices=sorted(cli_cmds))
+        sub_parser.add_argument("target", nargs="?", default="", help="Decision ID (unlock) or path/span (unfreeze)")
         sub_parser.add_argument("--project-root", dest="project_root", default=os.environ.get("STRAND_PROJECT_ROOT") or os.getcwd())
         sub_parser.add_argument("--a2a", action="store_true", help="Emit A2A JSON bundle on resume/handoff")
         sub_parser.add_argument("--purge", action="store_true", help="Also remove .strand/ directory on uninstall")
@@ -752,7 +893,10 @@ def main():
             return
 
         if not _c.store.is_initialized():
-            print(_not_initialized_err(), file=sys.stderr)
+            print(
+                f"ERR: No .strand/ initialized at '{_c.store.project_root}'.",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
         if sargs.cmd in ("resume", "handoff"):
@@ -762,7 +906,61 @@ def main():
             else:
                 print(_c.onboarding.generate_onboarding())
         elif sargs.cmd == "status":
-            print(strand_session(action="status"))
+            print(_status_line())
+        elif sargs.cmd == "unlock":
+            if not sargs.target:
+                print("ERR: Pass <decision_id> to unlock.", file=sys.stderr)
+                sys.exit(1)
+            matches = [d for d in _c.decisions.list_decisions() if d["id"] == sargs.target]
+            if not matches:
+                print(f"ERR: Decision not found: {sargs.target}", file=sys.stderr)
+                sys.exit(1)
+            dec = matches[0]
+            try:
+                ans = input(f"Unlock decision [{dec['id']}] '{dec['title']}'? Type 'y' or 'yes' to confirm: ").strip().lower()
+            except EOFError:
+                ans = ""
+            if ans not in ("y", "yes"):
+                print("Aborted: unlock declined or non-interactive input.", file=sys.stderr)
+                sys.exit(1)
+            _c.decisions.unlock_decision(dec["id"])
+            _c.drift._log_drift_event(
+                "decision_unlock",
+                {"allowed": True, "warnings": [{"type": "decision_unlock", "message": f"Unlocked decision '{dec['id']}' ({dec['title']}) via interactive CLI."}]},
+                "warning",
+            )
+            print(f"UNLOCKED [{dec['id']}] {dec['title']}")
+        elif sargs.cmd == "unfreeze":
+            if not sargs.target:
+                print("ERR: Pass <path_or_span> to unfreeze.", file=sys.stderr)
+                sys.exit(1)
+            try:
+                ans = input(f"Unfreeze/unlock protected target '{sargs.target}'? Type 'y' or 'yes' to confirm: ").strip().lower()
+            except EOFError:
+                ans = ""
+            if ans not in ("y", "yes"):
+                print("Aborted: unfreeze declined or non-interactive input.", file=sys.stderr)
+                sys.exit(1)
+            try:
+                if _has_span_colon(sargs.target):
+                    _c.dna.unlock_span(sargs.target)
+                    _c.drift._log_drift_event(
+                        "span_unlock",
+                        {"allowed": True, "filepath": sargs.target, "warnings": [{"type": "span_unlock", "message": f"Unlocked span '{sargs.target}' via interactive CLI."}]},
+                        "warning",
+                    )
+                    print(f"UNLOCKED_SPAN: {sargs.target}")
+                else:
+                    _c.dna.unfreeze_path(sargs.target)
+                    _c.drift._log_drift_event(
+                        "path_unfreeze",
+                        {"allowed": True, "filepath": sargs.target, "warnings": [{"type": "path_unfreeze", "message": f"Unfroze path '{sargs.target}' via interactive CLI."}]},
+                        "warning",
+                    )
+                    print(f"UNFROZEN: {sargs.target}")
+            except ValueError as e:
+                print(f"ERR: {e}", file=sys.stderr)
+                sys.exit(1)
         return
 
     parser = argparse.ArgumentParser(

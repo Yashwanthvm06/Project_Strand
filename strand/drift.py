@@ -231,22 +231,30 @@ class DriftDetector:
             "blocks": [],
         }
 
-        # Check if stack/dependency decisions are locked
-        stack_decisions = self.decisions.list_decisions(
-            category="stack", locked_only=True
-        )
-        dep_decisions = self.decisions.list_decisions(
-            category="dependency", locked_only=True
-        )
+        # Run dependency checks whenever ANY decision is locked OR project DNA is approved
+        any_locked = self.decisions.list_decisions(locked_only=True)
 
-        if stack_decisions or dep_decisions or dna.get("approved_by_user"):
+        if any_locked or dna.get("approved_by_user"):
             if action == "add":
+                pkg_rule = self.decisions.check_package_rule(package_name, action="add")
+                allowed_dec_ids = set(pkg_rule.get("allowed_decision_ids", []))
+                for d_hit in pkg_rule.get("denied_by", []):
+                    result["blocks"].append({
+                        "type": "decision_deny_packages",
+                        "decision_id": d_hit["decision_id"],
+                        "message": (
+                            f"🚫 BLOCKED: '{package_name}' is explicitly denied by locked decision "
+                            f"'{d_hit['decision_title']}' ({d_hit['reason']})."
+                        ),
+                    })
+                    result["allowed"] = False
+
                 result["warnings"].append({
                     "type": "new_dependency_while_locked",
                     "message": (
                         f"⚠️ Adding new dependency '{package_name}' while "
-                        f"stack decisions are LOCKED. Verify this doesn't "
-                        f"conflict with the approved tech stack."
+                        f"project decisions or stack are LOCKED. Verify this doesn't "
+                        f"conflict with locked decisions."
                     ),
                 })
 
@@ -260,7 +268,7 @@ class DriftDetector:
                 competing = self._check_competing_framework(
                     package_name, current_stack
                 )
-                if competing:
+                if competing and not allowed_dec_ids:
                     result["blocks"].append({
                         "type": "competing_framework",
                         "message": (
@@ -280,7 +288,7 @@ class DriftDetector:
                     base_pkg = re.split(r"[=<>~!\[\s;@]", raw_pkg, maxsplit=1)[0]
                 dep_viol = self.decisions.check_violation(f"add dependency {base_pkg}")
                 for v in dep_viol.get("violations", []):
-                    if v.get("classification") == "conflict":
+                    if v.get("classification") == "conflict" and v.get("decision_id") not in allowed_dec_ids:
                         result["blocks"].append({
                             "type": "decision_dependency_conflict",
                             "decision_id": v["decision_id"],
@@ -1647,6 +1655,7 @@ class DriftDetector:
             "mysql": "MySQL", "mysql2": "MySQL",
             "sqlite3": "SQLite", "better-sqlite3": "SQLite",
             "pymongo": "MongoDB", "mongoose": "MongoDB", "mongodb": "MongoDB",
+            "motor": "MongoDB", "mongoengine": "MongoDB", "beanie": "MongoDB",
             "jest": "Jest", "vitest": "Vitest", "mocha": "Mocha",
             "webpack": "Webpack", "vite": "Vite", "rollup": "Rollup",
             "esbuild": "esbuild", "parcel": "Parcel",

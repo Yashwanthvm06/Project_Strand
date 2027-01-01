@@ -162,6 +162,8 @@ class ProjectScanner:
         "mariadb": "MySQL",
         "pymongo": "MongoDB",
         "motor": "MongoDB",
+        "mongoengine": "MongoDB",
+        "beanie": "MongoDB",
         "tortoise-orm": "Tortoise ORM",
         "peewee": "Peewee ORM",
         "supabase": "Supabase",

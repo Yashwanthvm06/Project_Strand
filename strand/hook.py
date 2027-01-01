@@ -58,7 +58,8 @@ def install(
                 f"Existing non-Strand hook at {hook_path}. Pass force=True to overwrite."
             )
 
-    py_exe = Path(sys.executable).resolve().as_posix()
+    # Preserve virtualenv symlink path rather than dereferencing .venv/bin/python -> /usr/bin/python3.x
+    py_exe = Path(os.path.abspath(sys.executable)).as_posix()
     pkg_parent = Path(__file__).resolve().parent.parent.as_posix()
     strict_flag = "True" if strict else "False"
 

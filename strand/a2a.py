@@ -43,7 +43,7 @@ def _canonical_hmac(data: dict, secret: str) -> str:
 
 
 def _resolve_trust_policy(trust_policy: Optional[str]) -> str:
-    pol = (trust_policy or os.environ.get("STRAND_HANDOFF_POLICY", "permissive")).strip().lower()
+    pol = (trust_policy or os.environ.get("STRAND_HANDOFF_POLICY", "warn_unsigned")).strip().lower()
     if pol not in TRUST_POLICIES:
         raise ValueError(f"Invalid trust_policy '{pol}'. Use: {TRUST_POLICIES}")
     return pol

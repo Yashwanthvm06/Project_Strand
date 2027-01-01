@@ -40,6 +40,8 @@ class DecisionLock:
         category: str = "other",
         locked: bool = True,
         reason: str = "",
+        deny_packages: Optional[List[str]] = None,
+        allow_packages: Optional[List[str]] = None,
     ) -> dict:
         """
         Add a new decision and optionally lock it.
@@ -50,9 +52,21 @@ class DecisionLock:
             category: One of the CATEGORIES
             locked: Whether to lock immediately
             reason: Why this decision was made
+            deny_packages: Explicit list of blocked package names for deterministic checking
+            allow_packages: Explicit list of permitted package names overriding heuristic matches
         """
         if category not in self.CATEGORIES:
             category = "other"
+
+        def _norm_pkgs(pkgs: Optional[List[str]]) -> List[str]:
+            if not pkgs:
+                return []
+            out = []
+            for p in pkgs:
+                s = self._normalize_pkg_name(str(p))
+                if s and s not in out:
+                    out.append(s)
+            return out
 
         decision = {
             "id": f"dec_{uuid.uuid4().hex[:8]}",
@@ -64,6 +78,12 @@ class DecisionLock:
             "created_at": datetime.now().isoformat(),
             "reason": reason,
         }
+        norm_deny = _norm_pkgs(deny_packages)
+        norm_allow = _norm_pkgs(allow_packages)
+        if norm_deny:
+            decision["deny_packages"] = norm_deny
+        if norm_allow:
+            decision["allow_packages"] = norm_allow
 
         def _mut(data: dict) -> dict:
             data["decisions"].append(decision)
@@ -253,6 +273,41 @@ class DecisionLock:
         "phase", "phasing", "stop", "rip",
     })
 
+    @staticmethod
+    def _normalize_pkg_name(package_name: str) -> str:
+        """Normalize a package specifier (stripping versions/extras) for deterministic matching."""
+        import re as _re
+        raw = package_name.strip().lower()
+        if not raw:
+            return ""
+        if raw.startswith("@"):
+            parts = raw.split("@")
+            return "@" + parts[1] if len(parts) >= 2 else raw
+        return _re.split(r"[=<>~!\[\s;@]", raw, maxsplit=1)[0]
+
+    def check_package_rule(self, package_name: str, action: str = "add") -> dict:
+        """Evaluate structured deny_packages / allow_packages rules on locked decisions."""
+        base_pkg = self._normalize_pkg_name(package_name)
+        denied_by: List[dict] = []
+        allowed_decision_ids: List[str] = []
+        if not base_pkg:
+            return {"denied_by": denied_by, "allowed_decision_ids": allowed_decision_ids}
+
+        for dec in self.list_decisions(locked_only=True):
+            allows = {self._normalize_pkg_name(p) for p in dec.get("allow_packages", [])}
+            denies = {self._normalize_pkg_name(p) for p in dec.get("deny_packages", [])}
+            if base_pkg in allows:
+                allowed_decision_ids.append(dec["id"])
+            elif action == "add" and base_pkg in denies:
+                denied_by.append({
+                    "decision_id": dec["id"],
+                    "decision_title": dec["title"],
+                    "decision_category": dec["category"],
+                    "package": base_pkg,
+                    "reason": f"Explicitly denied by decision '{dec['title']}' deny_packages rule",
+                })
+        return {"denied_by": denied_by, "allowed_decision_ids": allowed_decision_ids}
+
     _COMPATIBLE_VERBS = frozenset({
         "display", "show", "showing", "dashboard", "analytics", "chart",
         "charts", "report", "reporting", "query", "queries", "querying",
@@ -262,6 +317,8 @@ class DecisionLock:
         "verifying", "healthcheck", "paginate", "pagination", "seed",
         "seeding", "pool", "pooling", "add", "adding", "create",
         "build", "implement", "format", "clean", "refactor", "optimize",
+        "fix", "fixing", "typo", "bump", "bumping", "upgrade", "upgrading",
+        "update", "updating", "patch", "patching", "tune", "tuning", "pin", "pinning",
     })
 
     # Nouns indicating the action operates ON a subcomponent rather than replacing the locked tech
@@ -278,6 +335,8 @@ class DecisionLock:
         "docstrings", "comment", "comments", "helper", "helpers",
         "type", "types", "interface", "interfaces", "serializer",
         "validator", "loading", "response",
+        "error", "errors", "message", "messages", "warning", "warnings",
+        "version", "versions", "release",
     })
     _STRUCTURAL_SUBCOMPONENTS = frozenset({
         "schema", "schemas", "config", "configs", "configuration",
@@ -294,6 +353,7 @@ class DecisionLock:
         "mysql": "mysql", "mariadb": "mysql",
         "sqlite": "sqlite", "sqlite3": "sqlite", "better-sqlite3": "sqlite",
         "mongo": "mongodb", "mongodb": "mongodb", "mongoose": "mongodb", "pymongo": "mongodb",
+        "motor": "mongodb", "mongoengine": "mongodb", "beanie": "mongodb",
         "documentdb": "document_db", "nosql": "document_db",
         "dynamodb": "dynamodb", "couchdb": "couchdb", "firestore": "firestore", "cassandra": "cassandra",
         # Frontend
