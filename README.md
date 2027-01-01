@@ -158,8 +158,8 @@ RULES: Work from NEXT | Respect LOCKS | `strand_check_drift` before arch/dep/git
 |---|---|
 | `strand_setup` | Initialize (`auto_rules=True`, `git_hook=True`) or `rescan` |
 | `strand_session` | `start`, `end`, `switch` (one-shot close + capture + next-model briefing), `handoff` (`summary="a2a"` for A2A JSON), `ingest_handoff`, or `status`; optional `checkpoint` (`done`/`remaining`/`tests_run`/`build_passed`) |
-| `strand_dna` | `get` (`full=True` for full JSON), `approve`, `update`, `add_guideline`, `add_constraint`, `freeze`/`unfreeze` (paths & `file:symbol` spans; `unfreeze` requires `confirm_user_approved=True`), `global_rule`, `search` |
-| `strand_decisions` | `lock`, `unlock` (`confirm_user_approved=True`), or `list` |
+| `strand_dna` | `get` (`full=True` for full JSON), `approve`, `update`, `add_guideline`, `add_constraint`, `freeze`/`unfreeze` (paths & `file:symbol` spans; `unfreeze` requires MCP elicitation or interactive CLI), `global_rule`, `search` |
+| `strand_decisions` | `lock` (supports optional `deny_packages`/`allow_packages`), `unlock` (requires MCP elicitation or interactive CLI), or `list` |
 | `strand_progress` | `report`, `add_milestone`, `add_task` (`depends_on`), or `update_task` |
 | `strand_check_drift` | `file_change`, `dependency`, `architecture`, `symbol_change`, `git_audit`, or `general` |
 | `strand_drift_log` | View recent drift blocks and warnings |
@@ -184,7 +184,9 @@ your-project/.strand/          strand/
                                ├── progress.py       # Milestones, depends_on DAG, completion gate
                                ├── capture.py        # Zero-token Git + task delta capture
                                ├── onboarding.py     # AI-Zip briefing + blockers + Global DNA
-                               ├── drift.py           # Pre/post-edit, symbol_change & git_audit checks
+                               ├── drift.py           # Pre-edit file, dependency & architecture drift checks
+                               ├── git_audit.py       # Git working-tree, pre-commit & CI range auditing
+                               ├── span_audit.py      # SHA-256 span locks, shadow detection & LSP symbol gate
                                ├── serena_bridge.py   # Optional stdio MCP client for Serena LSP
                                ├── hook.py            # Git pre-commit, post-commit & CI range CLI
                                ├── a2a.py            # A2A AgentCard & handoff artifact adapter
