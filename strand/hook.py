@@ -106,6 +106,59 @@ def run_capture(project_root: str) -> int:
     return 0
 
 
+def uninstall_project(project_root: str, purge_strand: bool = False) -> dict:
+    """Remove Strand Git hooks, strip <!-- strand-dna --> blocks from rule files, and optionally purge .strand/."""
+    import re
+    import shutil
+
+    root = Path(project_root).resolve()
+    hooks_removed = False
+    try:
+        hooks_removed = uninstall(str(root))
+    except RuntimeError:
+        pass
+
+    rules_cleaned = []
+    for fname in ("CLAUDE.md", ".cursorrules", "AGENTS.md", "GEMINI.md"):
+        fpath = root / fname
+        if not fpath.is_file():
+            continue
+        content = fpath.read_text(encoding="utf-8", errors="replace")
+        if "<!-- strand-dna -->" not in content:
+            continue
+        # Remove the <!-- strand-dna --> marker and its trailing instruction line
+        lines = content.splitlines(keepends=True)
+        kept = []
+        skip_next = False
+        for ln in lines:
+            if "<!-- strand-dna -->" in ln:
+                skip_next = True
+                continue
+            if skip_next:
+                skip_next = False
+                if "strand_session(" in ln or "strand-dna" in ln:
+                    continue
+            kept.append(ln)
+        new_text = "".join(kept).strip()
+        if not new_text:
+            fpath.unlink()
+        else:
+            fpath.write_text(new_text + "\n", encoding="utf-8")
+        rules_cleaned.append(fname)
+
+    purged = False
+    strand_dir = root / ".strand"
+    if purge_strand and strand_dir.exists():
+        shutil.rmtree(strand_dir, ignore_errors=True)
+        purged = True
+
+    return {
+        "hooks_removed": hooks_removed,
+        "rules_cleaned": rules_cleaned,
+        "strand_purged": purged,
+    }
+
+
 def uninstall(project_root: str) -> bool:
     """Remove Strand-managed pre-commit and post-commit hooks if present."""
     root = Path(project_root).resolve()
@@ -233,7 +286,7 @@ def main() -> None:
         print(f"Installed Strand pre-commit hook: {p}" + (" (+ post-commit)" if args.post_commit else ""))
     elif args.command == "uninstall":
         ok = uninstall(args.root)
-        print("Removed Strand pre-commit hook." if ok else "No Strand hook to remove.")
+        print("Removed Strand Git hooks (pre-commit / post-commit)." if ok else "No Strand hook to remove.")
     elif args.command == "status":
         print(status(args.root))
     elif args.command == "run":

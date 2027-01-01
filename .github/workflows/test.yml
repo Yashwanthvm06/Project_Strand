@@ -28,5 +28,8 @@ jobs:
       - name: Run integration and regression tests
         run: python test_strand.py
 
+      - name: Run adversarial bypass and Serena bridge tests
+        run: python tests/test_adversarial.py
+
       - name: Run 100-scenario governance & continuity benchmark
         run: python benchmarks/run_benchmark.py

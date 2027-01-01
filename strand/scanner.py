@@ -227,6 +227,7 @@ class ProjectScanner:
         self._scan_indicators(result)
         self._scan_node_dependencies(result)
         self._scan_python_dependencies(result)
+        self._scan_source_extensions(result)
         result["directory_structure"] = self._scan_directory_structure()
         result["key_files"] = self._find_key_files()
 
@@ -266,6 +267,44 @@ class ProjectScanner:
             result["databases"].append("Prisma ORM")
             result["key_files"].append("prisma/schema.prisma")
 
+    _EXT_TO_LANG = {
+        ".py": "python",
+        ".java": "java",
+        ".go": "go",
+        ".rs": "rust",
+        ".ts": "typescript",
+        ".tsx": "typescript",
+        ".cs": "csharp",
+        ".rb": "ruby",
+        ".kt": "kotlin",
+    }
+
+    def _scan_source_extensions(self, result: dict, max_files: int = 300) -> None:
+        """Detect languages from source file extensions when build manifests are omitted."""
+        stack = [self.root]
+        scanned = 0
+        while stack and scanned < max_files:
+            curr = stack.pop()
+            try:
+                with os.scandir(curr) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or name in self.SKIP_DIRS or name.endswith(".egg-info"):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    scanned += 1
+                    ext = Path(name).suffix.lower()
+                    lang = self._EXT_TO_LANG.get(ext)
+                    if lang:
+                        result["languages"].append(lang)
+                    if scanned >= max_files:
+                        break
+
     # ── Dependency scanning ──────────────────────────────────────────
 
     def _scan_node_dependencies(self, result: dict):
@@ -287,6 +326,8 @@ class ProjectScanner:
 
         for dep_name in all_deps:
             dep_lower = dep_name.lower()
+            if dep_lower == "typescript":
+                result["languages"].append("typescript")
             if dep_lower in self.FRAMEWORK_DEPS:
                 result["frameworks"].append(self.FRAMEWORK_DEPS[dep_lower])
             if dep_lower in self.DB_INDICATORS:

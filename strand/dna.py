@@ -436,14 +436,15 @@ class DNAGenerator:
         """Append a 2-line Strand onboarding rule to CLAUDE.md, .cursorrules, AGENTS.md, and GEMINI.md if missing."""
         snippet = (
             "\n<!-- strand-dna -->\n"
-            "Before editing code, call `strand_session(action='start')`. "
+            "Before editing code, call `strand_session(action='start', model_name='<your-model>')` "
+            "(or run `python -m strand resume` without MCP). "
             "Run `strand_check_drift(action_type='git_audit')` before finishing.\n"
         )
         updated = []
         for fname in ("CLAUDE.md", ".cursorrules", "AGENTS.md", "GEMINI.md"):
             fpath = self.store.project_root / fname
             existing = fpath.read_text(encoding="utf-8") if fpath.exists() else ""
-            if "strand_session(action='start')" not in existing:
+            if "strand_session(action='start'" not in existing:
                 fpath.write_text(existing.rstrip() + snippet if existing else snippet.lstrip(), encoding="utf-8")
                 updated.append(fname)
         return updated

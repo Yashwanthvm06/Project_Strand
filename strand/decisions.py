@@ -236,8 +236,21 @@ class DecisionLock:
         "bypass", "bypassing", "disable", "disabling", "change", "changing",
         "rewrite", "rewriting", "abandon", "abandoning", "ditch", "ditching",
         "substitute", "substituting", "deprecate", "deprecating", "instead",
-        "without", "versus", "rip", "port", "porting", "move", "moving",
+        "without", "rip", "port", "porting", "move", "moving",
         "phase", "phasing", "stop", "adopt", "adopting", "introduce",
+    })
+    _DOC_CONTEXT_WORDS = frozenset({
+        "document", "docs", "documentation", "readme", "contrast", "contrasts",
+        "compare", "compares", "comparing", "comparison", "explain", "explaining",
+        "mention", "mentions", "markdown", "changelog",
+    })
+    _STRICT_SWAP_VERBS = frozenset({
+        "replace", "replacing", "switch", "switching", "swap", "swapping",
+        "migrate", "migrating", "convert", "converting", "remove", "removing",
+        "drop", "dropping", "delete", "deleting", "rewrite", "rewriting",
+        "abandon", "abandoning", "ditch", "ditching", "substitute",
+        "substituting", "adopt", "adopting", "introduce", "move", "moving",
+        "phase", "phasing", "stop", "rip",
     })
 
     _COMPATIBLE_VERBS = frozenset({
@@ -281,6 +294,7 @@ class DecisionLock:
         "mysql": "mysql", "mariadb": "mysql",
         "sqlite": "sqlite", "sqlite3": "sqlite", "better-sqlite3": "sqlite",
         "mongo": "mongodb", "mongodb": "mongodb", "mongoose": "mongodb", "pymongo": "mongodb",
+        "documentdb": "document_db", "nosql": "document_db",
         "dynamodb": "dynamodb", "couchdb": "couchdb", "firestore": "firestore", "cassandra": "cassandra",
         # Frontend
         "react": "react", "reactjs": "react",
@@ -327,7 +341,7 @@ class DecisionLock:
     }
 
     _SEMANTIC_CLUSTERS = (
-        ("database", frozenset({"postgresql", "mysql", "sqlite", "mongodb", "dynamodb", "couchdb", "firestore", "cassandra"})),
+        ("database", frozenset({"postgresql", "mysql", "sqlite", "mongodb", "document_db", "dynamodb", "couchdb", "firestore", "cassandra"})),
         ("frontend", frozenset({"react", "vue", "angular", "svelte", "solidjs", "preact"})),
         ("meta_framework", frozenset({"nextjs", "nuxtjs", "remix", "astro"})),
         ("node_backend", frozenset({"express", "fastify", "koa", "hono", "nestjs"})),
@@ -364,6 +378,17 @@ class DecisionLock:
             ("session cookie", "cookie"),
             ("session cookies", "cookies"),
             ("server side", "session"),
+            ("document-oriented", "documentdb"),
+            ("document oriented", "documentdb"),
+            ("document store", "documentdb"),
+            ("document database", "documentdb"),
+            ("embedded file db", "sqlite"),
+            ("embedded db", "sqlite"),
+            ("embedded database", "sqlite"),
+            ("file db", "sqlite"),
+            ("file-based db", "sqlite"),
+            ("typed query", "graphql"),
+            ("single resolver", "graphql"),
         ):
             if phrase in low:
                 low = low.replace(phrase, canon)
@@ -452,6 +477,14 @@ class DecisionLock:
             return "operational_subcomponent"
         return "direct_target"
 
+    @classmethod
+    def _is_doc_mention(cls, proposed_action: str, proposed_words: set) -> bool:
+        """Return True for pure documentation/comparison mentions without swap intent."""
+        low = proposed_action.lower()
+        has_doc_cue = bool(proposed_words & cls._DOC_CONTEXT_WORDS) or ".md" in low or "readme" in low
+        has_strict_swap = bool(proposed_words & cls._STRICT_SWAP_VERBS)
+        return has_doc_cue and not has_strict_swap
+
     def check_stack_conflict(self, proposed_action: str, stack_items: List[str]) -> List[dict]:
         """Detect competing-cluster swaps against an approved project tech_stack."""
         if not stack_items:
@@ -461,6 +494,8 @@ class DecisionLock:
         if not stack_concepts:
             return []
         proposed_words = self._extract_tokens(proposed_action, min_len=2)
+        if self._is_doc_mention(proposed_action, proposed_words):
+            return []
         proposed_concepts = self._extract_concepts(proposed_words)
         conflicts = []
         for a_concept in sorted(stack_concepts):
@@ -512,6 +547,7 @@ class DecisionLock:
         proposed_concepts = self._extract_concepts(proposed_words)
         has_conflict_verb = bool(proposed_words & self._CONFLICT_VERBS)
         has_compatible_verb = bool(proposed_words & self._COMPATIBLE_VERBS)
+        is_doc_mention = self._is_doc_mention(proposed_action, proposed_words)
         is_file_edit_context = proposed_action.startswith(("Modifying ", "git_audit "))
 
         for dec in locked:
@@ -539,7 +575,19 @@ class DecisionLock:
 
             semantic_reasons = prohibited_hits + sorted(set(competing_hits))
 
-            if semantic_reasons:
+            if semantic_reasons and is_doc_mention:
+                related_decisions.append({
+                    "decision_id": dec["id"],
+                    "decision_title": dec["title"],
+                    "decision_category": dec["category"],
+                    "classification": "related",
+                    "confidence": "low",
+                    "reason": f"Documentation/comparison mention ({'; '.join(semantic_reasons[:3])})",
+                    "needs_approval": False,
+                    "matching_keywords": (matching_keywords or semantic_reasons)[:10],
+                    "severity": "low",
+                })
+            elif semantic_reasons:
                 reason = "; ".join(semantic_reasons[:4])
                 violations.append({
                     "decision_id": dec["id"],

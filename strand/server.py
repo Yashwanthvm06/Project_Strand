@@ -97,6 +97,13 @@ def _compact_json(data: dict) -> str:
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
 
 
+def _not_initialized_err() -> str:
+    return (
+        f"ERR: No .strand/ initialized at '{_c.store.project_root}'. "
+        "Pass --project-root <repo> (or set STRAND_PROJECT_ROOT), or call strand_setup first."
+    )
+
+
 def _split_colon_fields(raw: str, maxsplit: int = -1) -> list:
     """Split ':' fields while keeping Windows drive letters (e.g. D:\\repo\\a.py) intact."""
     if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
@@ -123,7 +130,7 @@ def strand_setup(
     """Initialize Strand DNA or rescan stack/structure (git_hook=True installs pre-commit enforcement)."""
     if rescan:
         if not _c.store.is_initialized():
-            return "ERR: Not initialized. Run strand_setup(rescan=False) first."
+            return _not_initialized_err()
         dna = _c.dna.rescan()
         ts = dna["tech_stack"]
         return (
@@ -171,11 +178,11 @@ def strand_session(
 ) -> str:
     """Manage sessions: action=start|end|handoff|ingest_handoff|status. Comma-separated work_done/files_modified/failed_attempts/unresolved."""
     if not _c.store.is_initialized():
-        return "ERR: Not initialized. Call strand_setup first."
+        return _not_initialized_err()
 
     if action == "start":
         session = _c.onboarding.start_session(model_name)
-        return f"SESSION:{session['id']}\n{_c.onboarding.generate_onboarding()}"
+        return f"SESSION:{session['id']}\n{_c.onboarding.generate_onboarding(exclude_session_id=session['id'])}"
 
     if action == "status":
         dna = _c.dna.get_dna()
@@ -287,7 +294,7 @@ def strand_dna(
 ) -> str:
     """Manage DNA: action=get|approve|update|add_guideline|add_constraint|freeze|unfreeze|global_rule|search. unfreeze requires confirm_user_approved=True."""
     if not _c.store.is_initialized():
-        return "ERR: Not initialized. Call strand_setup first."
+        return _not_initialized_err()
 
     if action == "get":
         data = _c.dna.get_dna() if full else _c.dna.get_compact_dna()
@@ -399,7 +406,7 @@ def strand_decisions(
 ) -> str:
     """Manage locked decisions: action=list|lock|unlock. unlock requires confirm_user_approved=True."""
     if not _c.store.is_initialized():
-        return "ERR: Not initialized. Call strand_setup first."
+        return _not_initialized_err()
 
     if action == "lock":
         if not title or not description:
@@ -456,7 +463,7 @@ def strand_progress(
 ) -> str:
     """Track progress: action=report|add_milestone|add_task|update_task. depends_on=comma-separated task IDs."""
     if not _c.store.is_initialized():
-        return "ERR: Not initialized. Call strand_setup first."
+        return _not_initialized_err()
 
     if action == "report":
         return _c.progress.get_progress_report(compact=True)
@@ -504,7 +511,7 @@ def strand_check_drift(
 ) -> str:
     """Check drift before/after edits: action_type=file_change|dependency|architecture|symbol_change|git_audit|general."""
     if not _c.store.is_initialized():
-        return "ERR: Not initialized. Call strand_setup first."
+        return _not_initialized_err()
 
     if action_type == "git_audit":
         result = _c.drift.audit_git_changes()
@@ -576,7 +583,7 @@ def strand_check_drift(
 def strand_drift_log(limit: int = 20) -> str:
     """View recent drift blocks and warnings."""
     if not _c.store.is_initialized():
-        return "ERR: Not initialized. Call strand_setup first."
+        return _not_initialized_err()
     return _c.drift.get_drift_summary(limit=max(1, min(limit, 100)))
 
 
@@ -656,7 +663,43 @@ def handoff() -> str:
 
 
 def main():
-    """Run the Strand DNA MCP server via stdio transport."""
+    """Run the Strand DNA MCP server (or resume/status/uninstall CLI helpers for non-MCP workflows)."""
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    cli_cmds = {"resume", "handoff", "status", "uninstall"}
+    if len(sys.argv) > 1 and sys.argv[1] in cli_cmds:
+        sub_parser = argparse.ArgumentParser(prog="strand-dna", description="Strand DNA CLI")
+        sub_parser.add_argument("cmd", choices=sorted(cli_cmds))
+        sub_parser.add_argument("--project-root", dest="project_root", default=os.environ.get("STRAND_PROJECT_ROOT") or os.getcwd())
+        sub_parser.add_argument("--a2a", action="store_true", help="Emit A2A JSON bundle on resume/handoff")
+        sub_parser.add_argument("--purge", action="store_true", help="Also remove .strand/ directory on uninstall")
+        sargs = sub_parser.parse_args()
+        set_project_root(sargs.project_root)
+
+        if sargs.cmd == "uninstall":
+            from .hook import uninstall_project
+            res = uninstall_project(sargs.project_root, purge_strand=sargs.purge)
+            print(_compact_json(res))
+            return
+
+        if not _c.store.is_initialized():
+            print(_not_initialized_err(), file=sys.stderr)
+            sys.exit(1)
+
+        if sargs.cmd in ("resume", "handoff"):
+            if sargs.a2a:
+                from .a2a import export_handoff_artifact
+                print(_compact_json(export_handoff_artifact(_c.store)))
+            else:
+                print(_c.onboarding.generate_onboarding())
+        elif sargs.cmd == "status":
+            print(strand_session(action="status"))
+        return
+
     parser = argparse.ArgumentParser(
         prog="strand-dna",
         description="Strand DNA — Local MCP server for AI project continuity and drift blocking.",

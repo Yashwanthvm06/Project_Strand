@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-3776AB.svg)](https://www.python.org/downloads/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-63B950.svg)](https://modelcontextprotocol.io)
 [![Tools](https://img.shields.io/badge/MCP%20Tools-7%20tools-blueviolet.svg)](#under-the-hood-7-tools-7-resources-2-prompts)
-[![Onboarding](https://img.shields.io/badge/AI--Zip-~171%20to%20322%20est.%20tok-orange.svg)](#ai-zip-onboarding-example)
+[![Onboarding](https://img.shields.io/badge/AI--Zip-~171%20to%20343%20est.%20tok-orange.svg)](#ai-zip-onboarding-example)
 
 > **7 tools · 7 resources · 2 prompts · 100% local & offline (zero API keys, zero vector DB)**
 
@@ -19,7 +19,7 @@
 
 ## ✨ Key Advantages of Strand DNA
 
-- **Cross-Model Continuity in One Call:** Compact `AI-Zip` onboarding (`687–871 chars / ~171–218 est. tokens` on minimal 1-lock baselines; `1,289 chars / ~322 est. tokens` on our 5-decision / 6-span polyglot fixture using `chars/4`) gives any incoming model your stack, locked decisions, progress, last completed session, and exact next task.
+- **Cross-Model Continuity & Universal Free-Tier Resume:** Compact `AI-Zip` onboarding (`687–933 chars / ~171–233 est. tokens` on minimal 1-lock baselines; `1,375 chars / ~343 est. tokens` on our 5-decision / 6-span polyglot fixture; bounded `<= 2,200 chars` at scale with automatic sudden-cutoff WIP recovery) gives any incoming model your stack, locks, and next task — and `python -m strand resume` + lossless `.strand/STRAND.md` let zero-MCP ChatGPT/Claude Web users resume cleanly too.
 - **Explicit 3-Tier Enforcement Model (Honest Trust Boundaries):**
   - **Advisory (MCP pre-edit checks):** `strand_check_drift` warns on decision conflicts, uncertain edits, and `APPROVAL_REQUIRED` impact — relies on the AI invoking and obeying MCP (not a local filesystem sandbox).
   - **Local Enforcement (`pre-commit` + `git_audit`):** `git_hook=True` / `python -m strand.hook install` blocks normal `git commit` calls touching `frozen_paths`, altered SHA-256 `locked_spans`, competing/removed approved dependencies, or stripped `.strand/` locks (and `git_audit` detects silent working-tree edits). Local hooks can still be bypassed via `--no-verify` if an agent has shell access.
@@ -186,6 +186,8 @@ python test_strand.py
 python tests/test_adversarial.py
 python benchmarks/run_benchmark.py
 python examples/cross_model_demo.py
+python -m strand resume --project-root /path/to/your/project
+python -m strand uninstall --project-root /path/to/your/project
 npx @modelcontextprotocol/inspector python -m strand --project-root /path/to/your/project
 ```
 

@@ -151,6 +151,9 @@ class StrandStore:
                 filepath = self.strand_dir / filename
                 if not filepath.exists():
                     self._write_unlocked(filepath, default_data)
+            gi_path = self.strand_dir / ".gitignore"
+            if not gi_path.exists():
+                self._atomic_write_text(gi_path, ".strand.lock\n*.bak\n*.bak2\n")
 
     def is_initialized(self) -> bool:
         """Check if Strand has been initialized for this project."""
@@ -254,8 +257,9 @@ class StrandStore:
         dna: Optional[dict] = None,
         decisions_data: Optional[dict] = None,
         progress: Optional[dict] = None,
+        sessions_data: Optional[dict] = None,
     ) -> None:
-        """Atomically sync .strand/STRAND.md inside the directory lock."""
+        """Atomically sync lossless .strand/STRAND.md inside the directory lock."""
         if not self.is_initialized():
             return
         with self.locked():
@@ -267,13 +271,20 @@ class StrandStore:
                     else self._read_unlocked(self.strand_dir / self.DECISIONS_FILE)
                 ).get("decisions", [])
                 progress = progress if progress is not None else self._read_unlocked(self.strand_dir / self.PROGRESS_FILE)
-            except (IOError, json.JSONDecodeError):
+                sessions = (
+                    sessions_data
+                    if sessions_data is not None
+                    else self._read_unlocked(self.strand_dir / self.SESSIONS_FILE)
+                ).get("sessions", [])
+            except (IOError, json.JSONDecodeError, ValueError):
                 return
 
             lines = [
                 f"# 🧬 {dna.get('project_name') or 'Strand Project'}",
                 "",
-                f"- **Approved:** {'Yes' if dna.get('approved_by_user') else 'No'} | **Phase:** {dna.get('current_phase') or 'unset'} | **Progress:** {progress.get('overall_progress', 0):.1f}%",
+                "> Auto-generated from `.strand/*.json` (do not edit manually; use Strand MCP/CLI).",
+                "",
+                f"- **Approved:** {'Yes' if dna.get('approved_by_user') else 'No'} | **Phase:** {dna.get('current_phase') or 'active'} | **Progress:** {progress.get('overall_progress', 0):.1f}%",
             ]
             if dna.get("problem_statement"):
                 lines.append(f"- **Problem:** {dna['problem_statement']}")
@@ -281,27 +292,61 @@ class StrandStore:
                 lines.append(f"- **Solution:** {dna['proposed_solution']}")
 
             stack = dna.get("tech_stack", {})
-            stack_items = stack.get("languages", []) + stack.get("frameworks", []) + stack.get("databases", [])
+            stack_items = stack.get("languages", []) + stack.get("frameworks", []) + stack.get("databases", []) + stack.get("tools", [])
             if stack_items:
                 lines.append(f"- **Stack:** {', '.join(stack_items)}")
             if dna.get("frozen_paths"):
                 lines.append(f"- **Frozen Paths:** {', '.join(dna['frozen_paths'])}")
+            if dna.get("locked_spans"):
+                spans = [f"`{s['path']}:{s['symbol']}`" for s in dna["locked_spans"]]
+                lines.append(f"- **Locked Spans (SHA-256):** {', '.join(spans)}")
+            if dna.get("guidelines"):
+                lines.append(f"- **Guidelines:** {'; '.join(dna['guidelines'])}")
+            if dna.get("constraints"):
+                lines.append(f"- **Constraints:** {'; '.join(dna['constraints'])}")
 
             locked = [d for d in decisions if d.get("locked")]
             if locked:
                 lines.extend(["", "## 🔒 Locked Decisions"])
                 for d in locked:
-                    lines.append(f"- **[{d['category']}] {d['title']}:** {d['description']}")
+                    why = f" *(why: {d['reason']})*" if d.get("reason") else ""
+                    lines.append(f"- **[{d['category']}] {d['title']}:** {d['description']}{why}")
 
             milestones = progress.get("milestones", [])
+            completed_ids = {t["id"] for ms in milestones for t in ms.get("tasks", []) if t.get("status") == "completed"}
+            next_task = None
+            for ms in milestones:
+                for t in ms.get("tasks", []):
+                    if t.get("status") in ("in_progress", "not_started") and all(dep in completed_ids for dep in t.get("depends_on", [])):
+                        next_task = t
+                        break
+                if next_task:
+                    break
+
             if milestones:
                 lines.extend(["", "## 📊 Milestones"])
                 for i, ms in enumerate(milestones, 1):
                     icon = "✅" if ms["status"] == "completed" else ("🔶" if ms["status"] == "in_progress" else "⬜")
                     lines.append(f"### {icon} {i}. {ms['title']}")
                     for t in ms.get("tasks", []):
-                        t_icon = "✅" if t["status"] == "completed" else ("🔶" if t["status"] == "in_progress" else "⬜")
-                        lines.append(f"- {t_icon} `{t['id']}` {t['title']}")
+                        t_icon = "✅" if t["status"] == "completed" else ("🔶" if t["status"] == "in_progress" else ("🚫" if t["status"] == "blocked" else "⬜"))
+                        deps = f" `[after: {','.join(t['depends_on'])}]`" if t.get("depends_on") else ""
+                        lines.append(f"- {t_icon} `{t['id']}` {t['title']}{deps}")
+
+            if next_task:
+                lines.extend(["", f"## ➡️ Next Unblocked Task", f"- `{next_task['id']}` **{next_task['title']}**"])
+                if next_task.get("notes"):
+                    lines.append(f"  - Note: {next_task['notes']}")
+
+            ended = [s for s in sessions if s.get("ended_at") is not None or bool(s.get("summary"))]
+            if ended:
+                last = max(ended, key=lambda s: s.get("ended_at") or s.get("started_at") or "")
+                lines.extend(["", "## 🔄 Latest Session Handoff"])
+                lines.append(f"- **Last (`{last.get('model', 'unknown')}`):** {last.get('summary', '')}")
+                if last.get("failed_attempts"):
+                    lines.append(f"- **Failed (DO NOT REPEAT):** {'; '.join(last['failed_attempts'][:4])}")
+                if last.get("unresolved"):
+                    lines.append(f"- **Unresolved:** {'; '.join(last['unresolved'][:4])}")
 
             self._atomic_write_text(self.strand_dir / "STRAND.md", "\n".join(lines) + "\n")
 

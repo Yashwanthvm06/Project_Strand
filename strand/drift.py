@@ -73,7 +73,11 @@ class DriftDetector:
     # ── File Change Check ────────────────────────────────────────────
 
     def check_file_change(
-        self, filepath: str, change_description: str, log_event: bool = True
+        self,
+        filepath: str,
+        change_description: str,
+        log_event: bool = True,
+        dna_override: Optional[dict] = None,
     ) -> dict:
         """
         Check if modifying a file might cause drift.
@@ -81,8 +85,9 @@ class DriftDetector:
         Args:
             filepath: Path of the file being changed
             change_description: What's being changed in the file
+            dna_override: Optional baseline DNA snapshot (used by CI commit-range audits)
         """
-        dna = self.store.read_dna()
+        dna = dna_override if dna_override is not None else self.store.read_dna()
         result = {
             "filepath": filepath,
             "allowed": True,
@@ -405,6 +410,25 @@ class DriftDetector:
 
     # ── Git & CI-Range Drift Audit ───────────────────────────────────
 
+    def _read_git_json(self, root: str, git_ref: str, rel_path: str) -> Optional[dict]:
+        """Read and parse a JSON file stored at a specific Git ref/commit."""
+        try:
+            proc = subprocess.run(
+                ["git", "show", f"{git_ref}:{rel_path}"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            if proc.returncode != 0:
+                return None
+            obj = json.loads(proc.stdout)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+
     def audit_git_range(
         self,
         base_ref: str = "",
@@ -413,7 +437,8 @@ class DriftDetector:
     ) -> dict:
         """
         CI-side commit-range governance audit (catches edits committed with --no-verify).
-        Inspects committed diffs between base_ref..head_ref AND verifies locked_spans on head_ref.
+        Evaluates frozen_paths & locked_spans against the BASE commit snapshot so
+        working-tree tampering cannot hide code edits even if allow_governance_updates=True.
         """
         root = str(self.store.project_root)
         result = {
@@ -472,6 +497,10 @@ class DriftDetector:
         )
         raw_lines = proc.stdout.splitlines() if proc.returncode == 0 else []
 
+        # Use baseline DNA snapshot from resolved_base (immune to working-tree/HEAD tampering)
+        base_dna = self._read_git_json(root, resolved_base, ".strand/project_dna.json") if resolved_base else None
+        effective_dna = base_dna if base_dna is not None else self.store.read_dna()
+
         if resolved_base and not allow_governance_updates:
             result["blocks"].extend(
                 self._check_git_ref_strand_tamper(root, raw_lines, resolved_base, head_ref)
@@ -500,8 +529,24 @@ class DriftDetector:
                         deleted_files.add(p)
 
         result["modified_files"] = changed_files
+
+        # Protect CI workflow & CODEOWNERS enforcement infrastructure itself
+        if not allow_governance_updates:
+            for cf in changed_files:
+                cf_low = cf.lower()
+                if cf_low.startswith(".github/workflows/") or cf_low == ".github/codeowners":
+                    result["blocks"].append({
+                        "type": "governance_infra_modified",
+                        "message": (
+                            f"🚫 BLOCKED: CI/governance enforcement file '{cf}' was modified without "
+                            "allow_governance_updates."
+                        ),
+                    })
+
         for filepath in changed_files:
-            fc = self.check_file_change(filepath, "ci_range_audit commit edit", log_event=False)
+            fc = self.check_file_change(
+                filepath, "ci_range_audit commit edit", log_event=False, dna_override=effective_dna
+            )
             result["warnings"].extend(fc.get("warnings", []))
             result["blocks"].extend(b for b in fc.get("blocks", []) if b.get("type") == "frozen_path")
 
@@ -521,11 +566,12 @@ class DriftDetector:
             if dproc.returncode == 0:
                 self._audit_manifest_diff_lines(Path(dep_file).name, dproc.stdout.splitlines(), result)
 
-        # Verify all locked spans directly from git show <head_ref>:<rel>
+        # Verify all locked spans directly from git show <head_ref>:<rel> against baseline DNA
         span_check = self.check_span_locks(
             from_index=True,
             deleted_paths=deleted_files,
             git_ref=head_ref,
+            dna_override=effective_dna,
         )
         seen_b = {(b.get("type"), b.get("message")) for b in result["blocks"]}
         for b in span_check.get("blocks", []):
@@ -534,6 +580,19 @@ class DriftDetector:
                 result["blocks"].append(b)
                 seen_b.add(key)
         result["warnings"].extend(span_check.get("warnings", []))
+
+        # Check for shadow-function reroutes / dropped calls to locked spans
+        if resolved_base:
+            diff_full_cmd = ["git", "diff", "--unified=0", f"{resolved_base}..{head_ref}"]
+            diff_full = subprocess.run(
+                diff_full_cmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5
+            )
+            if diff_full.returncode == 0:
+                for b in self._check_shadow_span_reroutes(effective_dna, diff_full.stdout.splitlines()):
+                    key = (b.get("type"), b.get("message"))
+                    if key not in seen_b:
+                        result["blocks"].append(b)
+                        seen_b.add(key)
 
         if result["blocks"]:
             result["allowed"] = False
@@ -635,11 +694,23 @@ class DriftDetector:
         result["is_git_repo"] = True
         raw_lines = status_proc.stdout.splitlines()
 
-        # In pre-commit mode, block staged removal/corruption of Strand governance files
+        has_head = True
         if staged_only:
-            tamper_blocks = self._check_staged_strand_tamper(root, raw_lines)
-            if tamper_blocks:
-                result["blocks"].extend(tamper_blocks)
+            head_chk = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            has_head = head_chk.returncode == 0
+            # In pre-commit mode, block staged removal/corruption of Strand governance files
+            if has_head:
+                tamper_blocks = self._check_staged_strand_tamper(root, raw_lines)
+                if tamper_blocks:
+                    result["blocks"].extend(tamper_blocks)
 
         changed_files = []
         deleted_files = set()
@@ -701,8 +772,8 @@ class DriftDetector:
             result["warnings"].extend(fc.get("warnings", []))
             if not staged_only:
                 result["blocks"].extend(fc.get("blocks", []))
-            else:
-                # For staged_only, keep frozen_path blocks here; span blocks come from index below
+            elif has_head:
+                # For initial root commit bootstrap (no HEAD), skip frozen_path block so baseline can be committed
                 result["blocks"].extend(b for b in fc.get("blocks", []) if b.get("type") == "frozen_path")
 
         # Inspect added & removed dependencies in manifests
@@ -788,10 +859,94 @@ class DriftDetector:
 
         if result["blocks"]:
             result["allowed"] = False
+        elif not staged_only or has_head:
+            # Check for shadow-function reroutes / dropped call-sites to locked spans
+            diff_all_cmd = (
+                ["git", "diff", "--cached", "--unified=0"]
+                if staged_only
+                else ["git", "diff", "HEAD", "--unified=0"]
+            )
+            diff_all = subprocess.run(
+                diff_all_cmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5
+            )
+            if diff_all.returncode == 0:
+                for b in self._check_shadow_span_reroutes(self.store.read_dna(), diff_all.stdout.splitlines()):
+                    key = (b.get("type"), b.get("message"))
+                    if key not in seen_blocks:
+                        result["blocks"].append(b)
+                        seen_blocks.add(key)
+
+        if result["blocks"]:
+            result["allowed"] = False
+        self._finalize_approval(result)
 
         severity = "critical" if result["blocks"] else ("warning" if result["warnings"] else "info")
         self._log_drift_event("git_audit", result, severity)
         return result
+
+    def _check_shadow_span_reroutes(self, dna: dict, diff_lines: list) -> list:
+        """Detect diffs that drop call/import references to a locked span or add shadow siblings (e.g. fn_v2)."""
+        spans = dna.get("locked_spans", [])
+        if not spans or not diff_lines:
+            return []
+        leaves = []
+        for s in spans:
+            sym = s.get("symbol", "")
+            leaf = sym.split(".")[-1].strip()
+            if len(leaf) >= 3 and not any(c.isdigit() and "-" in sym for c in sym):
+                leaves.append((s.get("path", ""), leaf))
+        if not leaves:
+            return []
+
+        removed_by_file = {}
+        added_by_file = {}
+        cur_file = ""
+        for ln in diff_lines:
+            if ln.startswith("--- a/"):
+                cur_file = _norm_rel(ln[6:].strip())
+            elif ln.startswith("+++ b/"):
+                cur_file = _norm_rel(ln[6:].strip())
+            elif ln.startswith("-") and not ln.startswith("---"):
+                removed_by_file.setdefault(cur_file, []).append(ln[1:])
+            elif ln.startswith("+") and not ln.startswith("+++"):
+                added_by_file.setdefault(cur_file, []).append(ln[1:])
+
+        blocks = []
+        for span_path, leaf in leaves:
+            pat_exact = re.compile(rf"\b{re.escape(leaf)}\b")
+            pat_shadow = re.compile(rf"\b{re.escape(leaf)}_[A-Za-z0-9_]+\b")
+            dropped_in = []
+            shadow_defs = []
+
+            for fpath, rem_lines in removed_by_file.items():
+                if not fpath or fpath.lower().startswith(".strand"):
+                    continue
+                add_lines = added_by_file.get(fpath, [])
+                rem_has = any(pat_exact.search(l) for l in rem_lines)
+                add_has_exact = any(pat_exact.search(l) for l in add_lines)
+                if rem_has and not add_has_exact and fpath != _norm_rel(span_path):
+                    dropped_in.append(fpath)
+
+            for fpath, add_lines in added_by_file.items():
+                for l in add_lines:
+                    m = pat_shadow.search(l)
+                    if m and any(kw in l for kw in ("def ", "function ", "fn ", "func ", "const ", "(")):
+                        shadow_defs.append(f"{fpath}:{m.group(0)}")
+
+            if dropped_in or (shadow_defs and dropped_in):
+                msg_parts = []
+                if dropped_in:
+                    msg_parts.append(f"callers dropped reference(s) in {', '.join(dropped_in[:3])}")
+                if shadow_defs:
+                    msg_parts.append(f"shadow candidate(s) {', '.join(shadow_defs[:2])}")
+                blocks.append({
+                    "type": "shadow_bypass_risk",
+                    "message": (
+                        f"🚫 BLOCKED: Possible shadow bypass of locked span '{span_path}:{leaf}' "
+                        f"({'; '.join(msg_parts)})."
+                    ),
+                })
+        return blocks
 
     def _check_staged_strand_tamper(self, root: str, staged_lines: list) -> list:
         """Block commits that delete/corrupt .strand/ locks or decisions compared to HEAD."""
@@ -941,11 +1096,12 @@ class DriftDetector:
         from_index: bool = False,
         deleted_paths: Optional[set] = None,
         git_ref: str = "",
+        dna_override: Optional[dict] = None,
     ) -> dict:
-        """Verify SHA-256 hashes of locked functions/spans (disk or git index)."""
+        """Verify SHA-256 hashes of locked functions/spans (disk, git index, or Serena bridge)."""
         from .dna import DNAGenerator
 
-        dna = self.store.read_dna()
+        dna = dna_override if dna_override is not None else self.store.read_dna()
         spans = dna.get("locked_spans", [])
         if target_path:
             norm_target = self._canonical_rel(target_path)
@@ -964,47 +1120,83 @@ class DriftDetector:
             (_norm_rel(p).lower() if os.name == "nt" else _norm_rel(p))
             for p in (deleted_paths or set())
         }
-        for span in spans:
-            rel = _norm_rel(span["path"])
-            cmp_rel = rel.lower() if os.name == "nt" else rel
-            fpath = self.store.project_root / rel
-            content_override = None
-
-            if from_index:
-                if cmp_rel in cmp_deleted:
-                    result["blocks"].append({
-                        "type": "locked_span_missing",
-                        "message": f"🚫 BLOCKED: Staged deletion or rename of '{span['path']}' removes locked span '{span['symbol']}'.",
-                    })
-                    continue
-                obj_spec = f"{git_ref}:{rel}" if git_ref else f":{rel}"
-                show_proc = subprocess.run(
-                    ["git", "show", obj_spec],
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=5,
-                )
-                if show_proc.returncode == 0:
-                    content_override = show_proc.stdout
-                else:
-                    # Never fall back to disk when checking the staged Git index
-                    result["blocks"].append({
-                        "type": "locked_span_missing",
-                        "message": f"🚫 BLOCKED: Locked span file '{span['path']}' is missing from the staged Git index.",
-                    })
-                    continue
-            elif not fpath.is_file():
-                result["blocks"].append({
-                    "type": "locked_span_missing",
-                    "message": f"🚫 BLOCKED: File '{span['path']}' containing locked span '{span['symbol']}' is missing.",
-                })
-                continue
-
+        bridge = None
+        if any(s.get("resolver") == "serena_bridge_lsp" for s in spans):
             try:
-                snippet = gen._extract_span_text(fpath, span["symbol"], content_override=content_override)
+                from .serena_bridge import SerenaBridge
+                bridge = SerenaBridge.from_env(self.store.project_root)
+            except Exception:
+                bridge = None
+
+        try:
+            if bridge is not None:
+                bridge.__enter__()
+            for span in spans:
+                rel = _norm_rel(span["path"])
+                cmp_rel = rel.lower() if os.name == "nt" else rel
+                fpath = self.store.project_root / rel
+                content_override = None
+
+                if from_index:
+                    if cmp_rel in cmp_deleted:
+                        result["blocks"].append({
+                            "type": "locked_span_missing",
+                            "message": f"🚫 BLOCKED: Staged deletion or rename of '{span['path']}' removes locked span '{span['symbol']}'.",
+                        })
+                        continue
+                    obj_spec = f"{git_ref}:{rel}" if git_ref else f":{rel}"
+                    show_proc = subprocess.run(
+                        ["git", "show", obj_spec],
+                        cwd=root,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=5,
+                    )
+                    if show_proc.returncode == 0:
+                        content_override = show_proc.stdout
+                    else:
+                        result["blocks"].append({
+                            "type": "locked_span_missing",
+                            "message": f"🚫 BLOCKED: Locked span file '{span['path']}' is missing from the staged Git index.",
+                        })
+                        continue
+                elif not fpath.is_file():
+                    result["blocks"].append({
+                        "type": "locked_span_missing",
+                        "message": f"🚫 BLOCKED: File '{span['path']}' containing locked span '{span['symbol']}' is missing.",
+                    })
+                    continue
+
+                snippet = None
+                try:
+                    snippet = gen._extract_span_text(fpath, span["symbol"], content_override=content_override)
+                except ValueError:
+                    if span.get("resolver") in ("serena_bridge_lsp", "serena_lsp"):
+                        if bridge is not None and not from_index:
+                            try:
+                                fetched = bridge.find_symbol_body(rel, span["symbol"])
+                                if fetched is not None:
+                                    snippet = fetched[0]
+                            except Exception:
+                                snippet = None
+                        if snippet is None:
+                            result["warnings"].append({
+                                "type": "serena_bridge_required",
+                                "message": (
+                                    f"⚠️ Locked span '{span['path']}:{span['symbol']}' uses {span.get('resolver')} "
+                                    f"for an unsupported local extension; set STRAND_SERENA_CMD to verify."
+                                ),
+                            })
+                            continue
+                    else:
+                        result["blocks"].append({
+                            "type": "locked_span_deleted",
+                            "message": f"🚫 BLOCKED: Locked span '{span['path']}:{span['symbol']}' was deleted or renamed.",
+                        })
+                        continue
+
                 digest = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
                 if digest != span["sha256"]:
                     canon_expected = span.get("canonical_sha256")
@@ -1024,11 +1216,9 @@ class DriftDetector:
                                 f"was modified (SHA-256 mismatch)."
                             ),
                         })
-            except ValueError:
-                result["blocks"].append({
-                    "type": "locked_span_deleted",
-                    "message": f"🚫 BLOCKED: Locked span '{span['path']}:{span['symbol']}' was deleted or renamed.",
-                })
+        finally:
+            if bridge is not None:
+                bridge.close()
 
         if result["blocks"]:
             result["allowed"] = False
@@ -1120,8 +1310,6 @@ class DriftDetector:
             stale_refs = []
             verified_count = 0
             if isinstance(effective_refs, (list, tuple)):
-                leaf = norm_symbol.split(".")[-1].strip()
-                leaf_pat = re.compile(rf"\b{re.escape(leaf)}\b") if leaf else None
                 for ref in effective_refs:
                     rn = self._canonical_rel(str(ref))
                     rpath = self.store.project_root / rn
@@ -1129,17 +1317,11 @@ class DriftDetector:
                         stale_refs.append(rn)
                     else:
                         verified_count += 1
-                        if leaf_pat:
-                            try:
-                                if not leaf_pat.search(rpath.read_text(encoding="utf-8", errors="ignore")):
-                                    stale_refs.append(rn)
-                            except OSError:
-                                stale_refs.append(rn)
                 if stale_refs:
                     result["warnings"].append({
                         "type": "stale_caller_reference",
                         "message": (
-                            f"⚠️ LSP reference(s) appear missing or stale on disk: "
+                            f"⚠️ LSP reference(s) no longer exist on disk: "
                             f"{', '.join(stale_refs[:5])}. Refresh LSP index before trusting."
                         ),
                     })

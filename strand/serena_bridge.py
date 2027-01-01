@@ -8,9 +8,11 @@ automatically retrieving semantic symbol bodies and cross-file caller references
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shlex
 import subprocess
+import threading
 from typing import List, Optional, Tuple
 
 
@@ -103,19 +105,42 @@ class SerenaBridge:
             json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n"
         )
         self._proc.stdin.flush()
-        while True:
-            raw = self._proc.stdout.readline()
-            if not raw:
-                raise RuntimeError("Serena MCP server closed stdout unexpectedly.")
-            raw = raw.strip()
-            if not raw:
-                continue
+
+        q: queue.Queue = queue.Queue(maxsize=1)
+        proc = self._proc
+
+        def _reader() -> None:
             try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if msg.get("id") == req_id:
-                return msg
+                while True:
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        q.put(("eof", None))
+                        return
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if msg.get("id") == req_id:
+                        q.put(("msg", msg))
+                        return
+            except Exception as exc:
+                q.put(("err", exc))
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        try:
+            kind, val = q.get(timeout=self.timeout)
+        except queue.Empty:
+            self.close()
+            raise TimeoutError(f"Serena MCP server timed out after {self.timeout}s")
+        if kind == "eof":
+            raise RuntimeError("Serena MCP server closed stdout unexpectedly.")
+        if kind == "err":
+            raise RuntimeError(f"SerenaBridge read failed: {val}")
+        return val
 
     def call_tool(self, tool_name: str, arguments: dict) -> str:
         resp = self._rpc("tools/call", {"name": tool_name, "arguments": arguments})

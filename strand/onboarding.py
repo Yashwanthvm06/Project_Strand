@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from .capture import capture_baseline, capture_session_delta, get_git_changes_summary
+from .capture import capture_baseline, capture_session_delta, get_git_changes_summary, get_working_tree_files
 from .ports import StrandStorePort
 from .decisions import DecisionLock
 from .progress import ProgressTracker
@@ -31,16 +31,33 @@ class OnboardingGate:
         self.decisions = DecisionLock(store)
         self.progress = ProgressTracker(store)
 
-    def generate_onboarding(self) -> str:
+    def generate_onboarding(
+        self,
+        max_chars: int = 2200,
+        exclude_session_id: Optional[str] = None,
+    ) -> str:
         """
         Generate an ultra-compact, semantically compressed ("AI-Zip")
-        onboarding briefing for a new AI session.
+        onboarding briefing with bounded size budget and sudden-cutoff recovery.
         """
         dna = self.store.read_dna()
-        locked_decisions = self.decisions.get_locked_constraints(compact=True)
         prog = self.progress.get_progress()
         next_task = self.progress.get_next_task()
         sessions = self.store.read_sessions()
+
+        # Compact decisions, trimming if total count is large
+        locked_decs = self.decisions.list_decisions(locked_only=True)
+        if not locked_decs:
+            locked_block = "LOCKS: none"
+        elif len(locked_decs) <= 8:
+            locked_block = self.decisions.get_locked_constraints(compact=True)
+        else:
+            lock_lines = ["LOCKS[DO NOT CHANGE]:"]
+            for d in locked_decs[:6]:
+                desc = d["description"][:70] + ("..." if len(d["description"]) > 70 else "")
+                lock_lines.append(f"- [{d['category']}] {d['title']}: {desc}")
+            lock_lines.append(f"... (+{len(locked_decs) - 6} more; call strand_decisions(action='list'))")
+            locked_block = "\n".join(lock_lines)
 
         # Header + identity on 2 dense lines
         phase = dna.get("current_phase") or "active"
@@ -74,7 +91,7 @@ class OnboardingGate:
             arch_str = " - ".join(x for x in [arch.get("pattern"), arch.get("description")] if x)
             briefing.append(f"ARCH: {arch_str}")
 
-        briefing.append(locked_decisions)
+        briefing.append(locked_block)
 
         # Progress on 1-2 dense lines
         pct = prog.get("overall_progress", 0)
@@ -102,15 +119,43 @@ class OnboardingGate:
         if blocked_items:
             briefing.append(f"BLOCKED: {', '.join(blocked_items[:4])}")
 
+        # Surface sudden-cutoff WIP recovery (crashed un-ended session, in_progress notes, dirty files)
+        sess_list = sessions.get("sessions", [])
+        unended_prior = [
+            s for s in sess_list
+            if s.get("ended_at") is None
+            and s.get("model") != "git-post-commit"
+            and s.get("id") != exclude_session_id
+        ]
+        in_prog_tasks = [
+            t for ms in prog.get("milestones", []) for t in ms.get("tasks", [])
+            if t.get("status") == "in_progress"
+        ]
+        dirty_files = get_working_tree_files(self.store) if (unended_prior or in_prog_tasks) else []
+        if unended_prior or any(t.get("notes") for t in in_prog_tasks) or dirty_files:
+            wip_parts = []
+            if unended_prior:
+                u = unended_prior[-1]
+                wip_parts.append(f"un-ended session {u.get('id')} ({u.get('model', 'unknown')})")
+            for t in in_prog_tasks[:2]:
+                note_str = f": {t['notes'][:60]}" if t.get("notes") else ""
+                wip_parts.append(f"{t['id']}{note_str}")
+            if dirty_files:
+                wip_parts.append(f"dirty=[{', '.join(dirty_files[:5])}]")
+            briefing.append(f"WIP[CUTOFF_RECOVERY]: {' | '.join(wip_parts)}")
+
         if dna.get("guidelines"):
-            briefing.append(f"GUIDELINES: {'; '.join(dna['guidelines'])}")
+            briefing.append(f"GUIDELINES: {'; '.join(dna['guidelines'][:6])}")
         if dna.get("constraints"):
-            briefing.append(f"CONSTRAINTS: {'; '.join(dna['constraints'])}")
+            briefing.append(f"CONSTRAINTS: {'; '.join(dna['constraints'][:6])}")
         if dna.get("frozen_paths"):
-            briefing.append(f"FROZEN[DO NOT EDIT]: {', '.join(dna['frozen_paths'])}")
+            briefing.append(f"FROZEN[DO NOT EDIT]: {', '.join(dna['frozen_paths'][:8])}")
         if dna.get("locked_spans"):
             spans = [f"{s['path']}:{s['symbol']}" for s in dna["locked_spans"]]
-            briefing.append(f"LOCKED_SPANS: {', '.join(spans)}")
+            if len(spans) > 6:
+                briefing.append(f"LOCKED_SPANS: {', '.join(spans[:6])} (+{len(spans) - 6} more)")
+            else:
+                briefing.append(f"LOCKED_SPANS: {', '.join(spans)}")
 
         # Load optional Global User DNA (~/.strand/global_dna.json)
         global_path = Path.home() / ".strand" / "global_dna.json"
@@ -121,12 +166,11 @@ class OnboardingGate:
                 raw_rules = raw_g.get("rules", []) if isinstance(raw_g, dict) else []
                 g_rules = [r.strip() for r in raw_rules if isinstance(r, str) and r.strip()] if isinstance(raw_rules, list) else []
                 if g_rules:
-                    briefing.append(f"GLOBAL: {'; '.join(g_rules)}")
+                    briefing.append(f"GLOBAL: {'; '.join(g_rules[:5])}")
             except (IOError, json.JSONDecodeError):
                 pass
 
-        # Show the most recent completed/summarized PREVIOUS session (skip crashed/un-ended ones)
-        sess_list = sessions.get("sessions", [])
+        # Show the most recent completed/summarized PREVIOUS session
         completed_sessions = [
             s for s in sess_list
             if s.get("ended_at") is not None or bool(s.get("summary"))
@@ -147,7 +191,6 @@ class OnboardingGate:
                 briefing.append(f"CLAIM_MISMATCH: {', '.join(last['unverified_claimed_files'][:4])}")
             if last.get("deleted_files"):
                 briefing.append(f"DELETED: {', '.join(last['deleted_files'][:4])}")
-            # Surface failed attempts & unresolved work concisely (0 bytes when empty)
             recent_failed = []
             for s in reversed(completed_sessions):
                 for item in s.get("failed_attempts", []):
@@ -166,7 +209,16 @@ class OnboardingGate:
             "`strand_progress(action='update_task')` & `strand_session(action='end')` when done."
         )
 
-        return "\n".join(briefing)
+        text = "\n".join(briefing)
+        if max_chars > 0 and len(text) > max_chars and len(locked_decs) > 3:
+            # Trim decision block further under tight budgets while preserving locks summary
+            trim_lines = ["LOCKS[DO NOT CHANGE]:"]
+            for d in locked_decs[:3]:
+                trim_lines.append(f"- [{d['category']}] {d['title']}")
+            trim_lines.append(f"... (+{len(locked_decs) - 3} more; call strand_decisions(action='list'))")
+            briefing[briefing.index(locked_block)] = "\n".join(trim_lines)
+            text = "\n".join(briefing)
+        return text
 
     # ── Session Management ───────────────────────────────────────────
 

@@ -699,7 +699,50 @@ def test_review_regressions():
         run_adversarial_suite()
         test_serena_mcp_bridge()
 
-        print("✅ All brutal-review regression, adversarial, Serena bridge & 100-scenario tests passed!")
+        # 12. Council DX/Scale checks: lossless STRAND.md, .strand/.gitignore, sudden-cutoff WIP recovery, 20-dec budget, CLI resume & uninstall
+        import sys as _sys
+        from strand.hook import uninstall_project
+
+        assert (root / ".strand" / ".gitignore").is_file()
+        assert ".strand.lock" in (root / ".strand" / ".gitignore").read_text(encoding="utf-8")
+
+        # Extension language fallback (.java without pom.xml)
+        (root / "Main.java").write_text("class Main {}\n", encoding="utf-8")
+        assert "java" in ProjectScanner(tmp).scan()["languages"]
+
+        # Lossless STRAND.md contains locked_spans + next task + failed attempts
+        strand_md = (root / ".strand" / "STRAND.md").read_text(encoding="utf-8")
+        assert "Locked Spans (SHA-256)" in strand_md and "Auto-generated from" in strand_md
+
+        # Sudden-cutoff WIP recovery (prior un-ended session + in_progress note + dirty file)
+        ms_wip = pt.add_milestone("WIP", "", ["Resume check"])
+        pt.update_task(ms_wip["tasks"][0]["id"], "in_progress", notes="Halfway through route")
+        (root / "dirty_wip.py").write_text("wip = True\n", encoding="utf-8")
+        s_unended = gate.start_session("claude")
+        s_next = gate.start_session("gemini")
+        wip_brief = gate.generate_onboarding(exclude_session_id=s_next["id"])
+        assert "WIP[CUTOFF_RECOVERY]:" in wip_brief and "Halfway through route" in wip_brief
+        assert "dirty=[" in wip_brief
+
+        # 20-decision scale budget stays compact (<= 2200 chars)
+        for idx in range(20):
+            dec.add_decision(f"ScaleRule {idx}", f"Always enforce deterministic rule #{idx} across modules", "other", locked=True)
+        capped_brief = gate.generate_onboarding(max_chars=2200, exclude_session_id=s_next["id"])
+        assert len(capped_brief) <= 2200, f"Scale onboarding exceeded budget: {len(capped_brief)}"
+
+        # Non-MCP CLI resume + status + uninstall --purge
+        res_cli = subprocess.run(
+            [_sys.executable, "-m", "strand", "resume", "--project-root", tmp],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        )
+        assert "STRAND ONBOARDING" in res_cli.stdout and "WIP[CUTOFF_RECOVERY]:" in res_cli.stdout
+
+        gen.write_client_rules()
+        un_res = uninstall_project(tmp, purge_strand=True)
+        assert "CLAUDE.md" in un_res["rules_cleaned"] and un_res["strand_purged"] is True
+        assert not (root / ".strand").exists()
+
+        print("✅ All brutal-review regression, adversarial, Serena bridge, council DX & 100-scenario tests passed!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
