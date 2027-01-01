@@ -126,20 +126,28 @@ def uninstall_project(project_root: str, purge_strand: bool = False) -> dict:
         content = fpath.read_text(encoding="utf-8", errors="replace")
         if "<!-- strand-dna -->" not in content:
             continue
-        # Remove the <!-- strand-dna --> marker and its trailing instruction line
-        lines = content.splitlines(keepends=True)
-        kept = []
-        skip_next = False
-        for ln in lines:
-            if "<!-- strand-dna -->" in ln:
-                skip_next = True
-                continue
-            if skip_next:
-                skip_next = False
-                if "strand_session(" in ln or "strand-dna" in ln:
+        # Strip bounded <!-- strand-dna --> ... <!-- /strand-dna --> blocks (or legacy 2-line block)
+        if "<!-- /strand-dna -->" in content:
+            new_text = re.sub(
+                r"\s*<!-- strand-dna -->.*?<!-- /strand-dna -->\s*",
+                "\n",
+                content,
+                flags=re.DOTALL,
+            ).strip()
+        else:
+            lines = content.splitlines(keepends=True)
+            kept = []
+            skip_next = False
+            for ln in lines:
+                if "<!-- strand-dna -->" in ln:
+                    skip_next = True
                     continue
-            kept.append(ln)
-        new_text = "".join(kept).strip()
+                if skip_next:
+                    skip_next = False
+                    if "strand_session(" in ln or "strand-dna" in ln:
+                        continue
+                kept.append(ln)
+            new_text = "".join(kept).strip()
         if not new_text:
             fpath.unlink()
         else:

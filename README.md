@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-3776AB.svg)](https://www.python.org/downloads/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-63B950.svg)](https://modelcontextprotocol.io)
 [![Tools](https://img.shields.io/badge/MCP%20Tools-7%20tools-blueviolet.svg)](#under-the-hood-7-tools-7-resources-2-prompts)
-[![Onboarding](https://img.shields.io/badge/AI--Zip-~171%20to%20343%20est.%20tok-orange.svg)](#ai-zip-onboarding-example)
+[![Onboarding](https://img.shields.io/badge/AI--Zip-~176%20to%20348%20est.%20tok-orange.svg)](#ai-zip-onboarding-example)
 
 > **7 tools · 7 resources · 2 prompts · 100% local & offline (zero API keys, zero vector DB)**
 
@@ -19,7 +19,7 @@
 
 ## ✨ Key Advantages of Strand DNA
 
-- **Cross-Model Continuity & Universal Free-Tier Resume:** Compact `AI-Zip` onboarding (`687–933 chars / ~171–233 est. tokens` on minimal 1-lock baselines; `1,375 chars / ~343 est. tokens` on our 5-decision / 6-span polyglot fixture; bounded `<= 2,200 chars` at scale with automatic sudden-cutoff WIP recovery) gives any incoming model your stack, locks, and next task — and `python -m strand resume` + lossless `.strand/STRAND.md` let zero-MCP ChatGPT/Claude Web users resume cleanly too.
+- **Cross-Model Continuity & Universal Free-Tier Resume:** Compact `AI-Zip` onboarding (`706–952 chars / ~176–238 est. tokens` on minimal 1-lock baselines; `1,394 chars / ~348 est. tokens` on our 5-decision / 6-span polyglot fixture; bounded `<= 2,200 chars` at scale with automatic sudden-cutoff WIP recovery) gives any incoming model your stack, locks, and next task — and `python -m strand resume` + lossless `.strand/STRAND.md` let zero-MCP ChatGPT/Claude Web users resume cleanly too.
 - **Explicit 3-Tier Enforcement Model (Honest Trust Boundaries):**
   - **Advisory (MCP pre-edit checks):** `strand_check_drift` warns on decision conflicts, uncertain edits, and `APPROVAL_REQUIRED` impact — relies on the AI invoking and obeying MCP (not a local filesystem sandbox).
   - **Local Enforcement (`pre-commit` + `git_audit`):** `git_hook=True` / `python -m strand.hook install` blocks normal `git commit` calls touching `frozen_paths`, altered SHA-256 `locked_spans`, competing/removed approved dependencies, or stripped `.strand/` locks (and `git_audit` detects silent working-tree edits). Local hooks can still be bypassed via `--no-verify` if an agent has shell access.
@@ -114,8 +114,22 @@ You don't need to memorize tool names. Speak in plain English and the AI drives 
 |---|---|
 | *"Start tracking this project and enable git hooks"* | Scans repo, creates `.strand/`, optionally writes `CLAUDE.md`/`.cursorrules`/`AGENTS.md`/`GEMINI.md`, and installs `pre-commit`/`post-commit` hooks |
 | *"Lock PostgreSQL and freeze `auth.py:login`"* | Records locked decision + hashes `login()` for drift checks & commit auditing |
-| *"I hit my limit, switching to Gemini"* | Auto-captures delta summary & produces a compact handoff |
-| *"Continue the project"* (in a new session) | Loads `AI-Zip` state, locked rules, blockers, and next unblocked task |
+| *"I hit my limit, switching to Gemini"* | Calls `strand_session(action="switch", model_name="gemini")` to capture Git delta, optional mid-task checkpoint, and emit the next-model briefing in one shot |
+| *"Continue the project"* (in a new session) | Loads `AI-Zip` state, locked rules, blockers, checkpoint steps, and next unblocked task |
+
+---
+
+## 🌐 Client Compatibility Matrix
+
+Strand stores state locally in `.strand/`, so **cross-model portability** works across MCP-native IDEs, CLIs, and zero-MCP web chat interfaces—with explicit limits on automatic execution per client:
+
+| Client / Environment | Integration Mode | What Works | Honest Limit |
+|---|---|---|---|
+| **Claude Desktop / Claude Code CLI** | Native MCP (`stdio`) | Full 7 tools, 7 resources, 2 prompts + `CLAUDE.md` rule | Client model decides when to call MCP unless Git/CI hooks catch drift |
+| **Cursor / Windsurf / Antigravity** | Native MCP (`stdio`) | Full 7 tools, 7 resources, prompts + `.cursorrules` / `GEMINI.md` / `AGENTS.md` | Pass `--project-root` in GUI config so `.strand/` resolves inside repo |
+| **VS Code (MCP)** | Native MCP (`stdio`) | Full MCP tools/resources via `.vscode/mcp.json` (`${workspaceFolder}`) | Requires VS Code MCP support enabled |
+| **ChatGPT Web / Gemini Web / Claude Web (Free Tiers)** | CLI + `.strand/STRAND.md` | Run `python -m strand resume` (or `--a2a`) and paste into web chat | Browser UIs do not auto-attach local stdio MCP servers without a bridge |
+| **GitHub Actions / Team CI** | Headless CLI (`strand.hook ci`) | Rejects `--no-verify` hook bypasses, tampered `.strand/`, and broken span locks | Requires repo branch protection + `CODEOWNERS` for hard enforcement |
 
 ---
 
@@ -143,7 +157,7 @@ RULES: Work from NEXT | Respect LOCKS | `strand_check_drift` before arch/dep/git
 | Tool | Purpose |
 |---|---|
 | `strand_setup` | Initialize (`auto_rules=True`, `git_hook=True`) or `rescan` |
-| `strand_session` | `start`, `end` (auto-captures delta, `failed_attempts`, and `unresolved` work), `handoff` (`summary="a2a"` for A2A JSON), `ingest_handoff`, or `status` |
+| `strand_session` | `start`, `end`, `switch` (one-shot close + capture + next-model briefing), `handoff` (`summary="a2a"` for A2A JSON), `ingest_handoff`, or `status`; optional `checkpoint` (`done`/`remaining`/`tests_run`/`build_passed`) |
 | `strand_dna` | `get` (`full=True` for full JSON), `approve`, `update`, `add_guideline`, `add_constraint`, `freeze`/`unfreeze` (paths & `file:symbol` spans; `unfreeze` requires `confirm_user_approved=True`), `global_rule`, `search` |
 | `strand_decisions` | `lock`, `unlock` (`confirm_user_approved=True`), or `list` |
 | `strand_progress` | `report`, `add_milestone`, `add_task` (`depends_on`), or `update_task` |

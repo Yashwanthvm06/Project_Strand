@@ -738,9 +738,42 @@ def test_review_regressions():
         assert "STRAND ONBOARDING" in res_cli.stdout and "WIP[CUTOFF_RECOVERY]:" in res_cli.stdout
 
         gen.write_client_rules()
+        claude_md = (root / "CLAUDE.md").read_text(encoding="utf-8")
+        assert "MANDATORY PROJECT RULE (Strand DNA)" in claude_md and "<!-- /strand-dna -->" in claude_md
+
+        # One-shot switch_session + structured implementation checkpoint (AI-Zip + STRAND.md + A2A)
+        cp_payload = {
+            "task": "Implement JWT middleware",
+            "completed": ["JWT dependency installed", "Token validator helper created"],
+            "remaining": ["Add middleware wiring", "Write expiry tests"],
+            "failed_attempts": ["Middleware class caused circular import"],
+            "verification": {"tests_run": False, "build_passed": True},
+        }
+        sw_res = gate.switch_session(
+            target_model="gemini",
+            summary="80% JWT middleware done",
+            checkpoint=cp_payload,
+        )
+        assert sw_res["status"] == "switched" and sw_res["target_model"] == "gemini"
+        assert "CHECKPOINT:" in sw_res["next_onboarding"]
+        assert "done=[JWT dependency installed, Token validator helper created]" in sw_res["next_onboarding"]
+        assert "rem=[Add middleware wiring, Write expiry tests]" in sw_res["next_onboarding"]
+        assert "verify=(tests_run=no, build_passed=yes)" in sw_res["next_onboarding"]
+        assert "FAILED[DO NOT REPEAT]:" in sw_res["next_onboarding"] and "circular import" in sw_res["next_onboarding"]
+        md_text = (root / ".strand" / "STRAND.md").read_text(encoding="utf-8")
+        assert "**Checkpoint Completed:**" in md_text and "**Verification:** tests_run=False, build_passed=True" in md_text
+        a2a_cp = export_handoff_artifact(store, target_model="gemini")
+        assert a2a_cp["artifacts"][0]["parts"][1]["data"]["session"]["checkpoint"]["completed"] == cp_payload["completed"]
+
+        # switch_session also works safely when no prior active session is open
+        sw_no_active = gate.switch_session(target_model="gpt", summary="Emergency handoff")
+        assert sw_no_active["status"] == "switched" and "Emergency handoff" in sw_no_active["next_onboarding"]
+
+        # Uninstall cleans up bounded multi-line <!-- strand-dna --> ... <!-- /strand-dna --> rules cleanly
         un_res = uninstall_project(tmp, purge_strand=True)
         assert "CLAUDE.md" in un_res["rules_cleaned"] and un_res["strand_purged"] is True
         assert not (root / ".strand").exists()
+        assert not (root / "CLAUDE.md").exists()
 
         print("✅ All brutal-review regression, adversarial, Serena bridge, council DX & 100-scenario tests passed!")
     finally:
@@ -778,6 +811,20 @@ def test_mcp_server_tools():
             assert not (await srv.mcp.call_tool("strand_session", {"action": "end", "summary": "Done"})).is_error
             end_again = await srv.mcp.call_tool("strand_session", {"action": "end", "summary": "Oops"})
             assert "ERR:" in str(end_again), "Ending with no active un-ended session must return ERR"
+            # One-shot MCP switch with compact checkpoint & JSON checkpoint
+            assert not (await srv.mcp.call_tool("strand_session", {"action": "start", "model_name": "claude"})).is_error
+            sw_mcp = await srv.mcp.call_tool(
+                "strand_session",
+                {
+                    "action": "switch",
+                    "model_name": "gemini",
+                    "summary": "Switching at quota limit",
+                    "checkpoint": "task=Auth; done=Token helper; rem=Middleware tests; tests_run=false; build_passed=true",
+                },
+            )
+            assert "SWITCHED:" in str(sw_mcp) and "CHECKPOINT:" in str(sw_mcp) and "verify=(tests_run=no, build_passed=yes)" in str(sw_mcp)
+            bad_cp = await srv.mcp.call_tool("strand_session", {"action": "switch", "model_name": "gpt", "checkpoint": "{bad json"})
+            assert "ERR:" in str(bad_cp)
             assert not (await srv.mcp.call_tool("strand_dna", {"action": "search", "value": "PostgreSQL"})).is_error
             drift_r = await srv.mcp.call_tool("strand_check_drift", {"action_type": "dependency", "action_description": "add vue"})
             assert "BLOCKED" in str(drift_r)

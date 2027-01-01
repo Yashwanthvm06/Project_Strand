@@ -433,12 +433,15 @@ class DNAGenerator:
         return self.store.update_dna(_mut)
 
     def write_client_rules(self) -> list:
-        """Append a 2-line Strand onboarding rule to CLAUDE.md, .cursorrules, AGENTS.md, and GEMINI.md if missing."""
+        """Append mandatory Strand DNA onboarding & governance rules to CLAUDE.md, .cursorrules, AGENTS.md, and GEMINI.md if missing."""
         snippet = (
             "\n<!-- strand-dna -->\n"
-            "Before editing code, call `strand_session(action='start', model_name='<your-model>')` "
-            "(or run `python -m strand resume` without MCP). "
-            "Run `strand_check_drift(action_type='git_audit')` before finishing.\n"
+            "MANDATORY PROJECT RULE (Strand DNA):\n"
+            "Before editing any project file:\n"
+            "1. Call `strand_session(action='start', model_name='<your-model>')` (or read `strand://project/onboarding`, or run `python -m strand resume` without MCP).\n"
+            "2. Read locked decisions, frozen paths/spans, and the next unblocked task (`NEXT`).\n"
+            "3. Run `strand_check_drift` before architecture/dependency/frozen edits, and run `git_audit` or `strand_session(action='switch', model_name='<next-model>')` before handing off.\n"
+            "<!-- /strand-dna -->\n"
         )
         updated = []
         for fname in ("CLAUDE.md", ".cursorrules", "AGENTS.md", "GEMINI.md"):

@@ -191,6 +191,33 @@ class OnboardingGate:
                 briefing.append(f"CLAIM_MISMATCH: {', '.join(last['unverified_claimed_files'][:4])}")
             if last.get("deleted_files"):
                 briefing.append(f"DELETED: {', '.join(last['deleted_files'][:4])}")
+            cp = last.get("checkpoint")
+            if isinstance(cp, dict) and cp:
+                cp_parts = []
+                if cp.get("task"):
+                    cp_parts.append(f"task={str(cp['task'])[:40]}")
+                done_items = cp.get("completed") or []
+                if done_items:
+                    shown = ", ".join(done_items[:3]) + (
+                        f" (+{len(done_items) - 3})" if len(done_items) > 3 else ""
+                    )
+                    cp_parts.append(f"done=[{shown}]")
+                rem_items = cp.get("remaining") or []
+                if rem_items:
+                    shown = ", ".join(rem_items[:3]) + (
+                        f" (+{len(rem_items) - 3})" if len(rem_items) > 3 else ""
+                    )
+                    cp_parts.append(f"rem=[{shown}]")
+                ver = cp.get("verification") or {}
+                v_bits = []
+                if "tests_run" in ver:
+                    v_bits.append(f"tests_run={'yes' if ver['tests_run'] else 'no'}")
+                if "build_passed" in ver:
+                    v_bits.append(f"build_passed={'yes' if ver['build_passed'] else 'no'}")
+                if v_bits:
+                    cp_parts.append(f"verify=({', '.join(v_bits)})")
+                if cp_parts:
+                    briefing.append(f"CHECKPOINT: {' | '.join(cp_parts)}")
             recent_failed = []
             for s in reversed(completed_sessions):
                 for item in s.get("failed_attempts", []):
@@ -206,7 +233,7 @@ class OnboardingGate:
 
         briefing.append(
             "RULES: Work from NEXT | Respect LOCKS | `strand_check_drift` before arch/dep/git edits | "
-            "`strand_progress(action='update_task')` & `strand_session(action='end')` when done."
+            "`strand_progress(action='update_task')` & `strand_session(action='end'|'switch')` when done/switching."
         )
 
         text = "\n".join(briefing)
@@ -259,6 +286,47 @@ class OnboardingGate:
 
         return self.store.update_sessions(_mut)
 
+    @staticmethod
+    def normalize_checkpoint(
+        checkpoint: Optional[dict] = None,
+        completed_steps: Optional[list] = None,
+        remaining_steps: Optional[list] = None,
+        tests_run: Optional[bool] = None,
+        build_passed: Optional[bool] = None,
+        task: str = "",
+    ) -> Optional[dict]:
+        """Normalize an optional structured mid-task implementation checkpoint."""
+        src = dict(checkpoint) if isinstance(checkpoint, dict) else {}
+        task_name = str(src.get("task") or task or "").strip()
+        done_raw = completed_steps if completed_steps is not None else src.get("completed", [])
+        rem_raw = remaining_steps if remaining_steps is not None else src.get("remaining", [])
+
+        done_list = [str(x).strip() for x in (done_raw or []) if str(x).strip()][:12]
+        rem_list = [str(x).strip() for x in (rem_raw or []) if str(x).strip()][:12]
+
+        ver_src = src.get("verification") if isinstance(src.get("verification"), dict) else {}
+        verification: dict = {}
+        t_flag = tests_run if tests_run is not None else ver_src.get("tests_run")
+        b_flag = build_passed if build_passed is not None else ver_src.get("build_passed")
+        if isinstance(t_flag, bool):
+            verification["tests_run"] = t_flag
+        if isinstance(b_flag, bool):
+            verification["build_passed"] = b_flag
+
+        if not (task_name or done_list or rem_list or verification):
+            return None
+
+        out: dict = {}
+        if task_name:
+            out["task"] = task_name
+        if done_list:
+            out["completed"] = done_list
+        if rem_list:
+            out["remaining"] = rem_list
+        if verification:
+            out["verification"] = verification
+        return out
+
     def end_session(
         self,
         session_id: str,
@@ -268,6 +336,11 @@ class OnboardingGate:
         auto_capture: bool = True,
         failed_attempts: Optional[list] = None,
         unresolved: Optional[list] = None,
+        checkpoint: Optional[dict] = None,
+        completed_steps: Optional[list] = None,
+        remaining_steps: Optional[list] = None,
+        tests_run: Optional[bool] = None,
+        build_passed: Optional[bool] = None,
     ) -> dict:
         """
         End a session and log what was accomplished.
@@ -279,6 +352,20 @@ class OnboardingGate:
         target = next((s for s in sess_data.get("sessions", []) if s["id"] == session_id), None)
         if target is None:
             raise ValueError(f"Session not found: {session_id}")
+
+        norm_cp = self.normalize_checkpoint(
+            checkpoint=checkpoint,
+            completed_steps=completed_steps,
+            remaining_steps=remaining_steps,
+            tests_run=tests_run,
+            build_passed=build_passed,
+        )
+        cp_failed = (
+            [str(x).strip() for x in checkpoint.get("failed_attempts", []) if str(x).strip()]
+            if isinstance(checkpoint, dict) and isinstance(checkpoint.get("failed_attempts"), list)
+            else []
+        )
+        eff_failed = failed_attempts if failed_attempts else (cp_failed or None)
 
         already_ended = target.get("ended_at") is not None
         need_capture = (
@@ -342,12 +429,16 @@ class OnboardingGate:
                     if git_info.get("renamed"):
                         s["renamed_files"] = list(git_info["renamed"])
 
-                    if failed_attempts:
-                        s["failed_attempts"] = list(failed_attempts)
+                    if eff_failed:
+                        s["failed_attempts"] = list(eff_failed)
                     else:
                         s.setdefault("failed_attempts", [])
+                    if norm_cp is not None:
+                        s["checkpoint"] = norm_cp
                     if unresolved:
                         s["unresolved"] = list(unresolved)
+                    elif norm_cp and norm_cp.get("remaining") and (not was_ended or not s.get("unresolved")):
+                        s["unresolved"] = list(norm_cp["remaining"][:6])
                     elif not was_ended or not s.get("unresolved"):
                         s["unresolved"] = list(delta.get("unresolved", s.get("unresolved", [])))
                     if delta.get("diff_stat"):
@@ -356,6 +447,64 @@ class OnboardingGate:
             raise ValueError(f"Session not found: {session_id}")
 
         return self.store.update_sessions(_mut)
+
+    def switch_session(
+        self,
+        target_model: str = "next-model",
+        session_id: str = "",
+        summary: str = "",
+        work_done: Optional[list] = None,
+        files_modified: Optional[list] = None,
+        failed_attempts: Optional[list] = None,
+        unresolved: Optional[list] = None,
+        checkpoint: Optional[dict] = None,
+        completed_steps: Optional[list] = None,
+        remaining_steps: Optional[list] = None,
+        tests_run: Optional[bool] = None,
+        build_passed: Optional[bool] = None,
+        auto_capture: bool = True,
+    ) -> dict:
+        """
+        One-shot model switch: capture/close the active session (preserving failed
+        attempts, unresolved items, and optional structured checkpoint) and return
+        the fresh AI-Zip onboarding briefing for the incoming target model.
+        """
+        target_label = (target_model or "").strip() or "next-model"
+        sid = session_id.strip() if session_id else ""
+        if not sid:
+            sess_list = self.store.read_sessions().get("sessions", [])
+            active = [
+                s for s in sess_list
+                if s.get("ended_at") is None and s.get("model") != "git-post-commit"
+            ]
+            if active:
+                sid = active[-1]["id"]
+            else:
+                # Outgoing model hit its limit without calling start: create & seal snapshot session
+                created = self.start_session("outgoing-model")
+                sid = created["id"]
+
+        closed = self.end_session(
+            session_id=sid,
+            summary=summary,
+            work_done=work_done,
+            files_modified=files_modified,
+            auto_capture=auto_capture,
+            failed_attempts=failed_attempts,
+            unresolved=unresolved,
+            checkpoint=checkpoint,
+            completed_steps=completed_steps,
+            remaining_steps=remaining_steps,
+            tests_run=tests_run,
+            build_passed=build_passed,
+        )
+        next_onboarding = self.generate_onboarding()
+        return {
+            "status": "switched",
+            "target_model": target_label,
+            "closed_session": closed,
+            "next_onboarding": next_onboarding,
+        }
 
     def auto_capture_commit(self, model_name: str = "git-post-commit") -> dict:
         """Record a compact zero-token checkpoint from the latest Git commit."""

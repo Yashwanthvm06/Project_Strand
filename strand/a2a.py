@@ -138,6 +138,7 @@ def export_handoff_artifact(
             "failed_attempts": last_sess.get("failed_attempts", [])[:6],
             "unresolved": last_sess.get("unresolved", [])[:6],
             "diff_stat": last_sess.get("diff_stat", ""),
+            **({"checkpoint": last_sess["checkpoint"]} if last_sess.get("checkpoint") else {}),
         },
         "dna_compact": compact_dna,
         "locked_decisions": [

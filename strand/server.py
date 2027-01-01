@@ -7,6 +7,7 @@ from datetime import datetime
 import json
 import os
 import sys
+from typing import Optional
 
 from mcp.server.mcpserver import MCPServer
 
@@ -24,7 +25,7 @@ INSTRUCTIONS = (
     "Strand DNA: manage project continuity invisibly from plain English. "
     "Call `strand_session(action='start', model_name='<model>')` first. "
     "Call `strand_check_drift` before dep/arch/git changes (stop if BLOCKED). "
-    "Update tasks via `strand_progress` and call `strand_session(action='end')` when done."
+    "Update tasks via `strand_progress` and call `strand_session(action='end'|'switch')` when done or switching."
 )
 
 mcp = MCPServer("strand-dna", instructions=INSTRUCTIONS)
@@ -165,6 +166,36 @@ def strand_setup(
     )
 
 
+def _parse_checkpoint_arg(raw: str) -> Optional[dict]:
+    """Parse optional JSON or 'done=a,b; rem=c,d; tests_run=true; build_passed=false' checkpoint string."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("checkpoint JSON must be an object.")
+        return parsed
+    out: dict = {}
+    for seg in text.split(";"):
+        if "=" not in seg:
+            continue
+        k, v = seg.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if key in ("task",):
+            out["task"] = val
+        elif key in ("done", "completed"):
+            out["completed"] = [x.strip() for x in val.split(",") if x.strip()]
+        elif key in ("rem", "remaining"):
+            out["remaining"] = [x.strip() for x in val.split(",") if x.strip()]
+        elif key in ("tests_run", "build_passed"):
+            out.setdefault("verification", {})[key] = val.lower() in ("1", "true", "yes", "pass", "passed")
+    if not out:
+        raise ValueError("checkpoint must be a JSON object or key=value pairs (done=...; rem=...; tests_run=true).")
+    return out
+
+
 @mcp.tool()
 def strand_session(
     action: str = "start",
@@ -175,8 +206,9 @@ def strand_session(
     files_modified: str = "",
     failed_attempts: str = "",
     unresolved: str = "",
+    checkpoint: str = "",
 ) -> str:
-    """Manage sessions: action=start|end|handoff|ingest_handoff|status. Comma-separated work_done/files_modified/failed_attempts/unresolved."""
+    """Manage sessions: action=start|end|switch|handoff|ingest_handoff|status. Comma-separated work_done/files_modified/failed_attempts/unresolved; optional checkpoint JSON."""
     if not _c.store.is_initialized():
         return _not_initialized_err()
 
@@ -216,6 +248,7 @@ def strand_session(
                 return "ERR: No active un-ended session. Pass session_id from action='start'."
             session_id = active[-1]["id"]
         try:
+            cp_dict = _parse_checkpoint_arg(checkpoint)
             work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
             files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
             failed_list = [x.strip() for x in failed_attempts.split(",") if x.strip()] if failed_attempts else []
@@ -228,12 +261,44 @@ def strand_session(
                 auto_capture=True,
                 failed_attempts=failed_list or None,
                 unresolved=unresolved_list or None,
+                checkpoint=cp_dict,
             )
             return (
                 f"OK session ended ({session['id']}): {session['summary']} "
                 f"[{len(session['work_done'])} items, {len(session['files_modified'])} files]"
             )
-        except ValueError as e:
+        except (ValueError, json.JSONDecodeError) as e:
+            return f"ERR: {e}"
+
+    if action == "switch":
+        try:
+            cp_dict = _parse_checkpoint_arg(checkpoint)
+            work_list = [w.strip() for w in work_done.split(",") if w.strip()] if work_done else []
+            files_list = [f.strip() for f in files_modified.split(",") if f.strip()] if files_modified else []
+            failed_list = [x.strip() for x in failed_attempts.split(",") if x.strip()] if failed_attempts else []
+            unresolved_list = [x.strip() for x in unresolved.split(",") if x.strip()] if unresolved else []
+            want_a2a = summary.strip().lower() == "a2a"
+            res = _c.onboarding.switch_session(
+                target_model=model_name,
+                session_id=session_id,
+                summary="" if want_a2a else summary,
+                work_done=work_list,
+                files_modified=files_list,
+                failed_attempts=failed_list or None,
+                unresolved=unresolved_list or None,
+                checkpoint=cp_dict,
+                auto_capture=True,
+            )
+            if want_a2a:
+                from .a2a import export_handoff_artifact
+                return _compact_json(export_handoff_artifact(_c.store, target_model=res["target_model"]))
+            closed = res["closed_session"]
+            return (
+                f"SWITCHED:{closed['id']} -> {res['target_model']} "
+                f"[{len(closed['work_done'])} items, {len(closed['files_modified'])} files]\n"
+                f"{res['next_onboarding']}"
+            )
+        except (ValueError, json.JSONDecodeError) as e:
             return f"ERR: {e}"
 
     if action == "handoff":
@@ -281,7 +346,7 @@ def strand_session(
         res = ingest_handoff_artifact(_c.store, payload, incoming_model=model_name)
         return _compact_json(res)
 
-    return "ERR: action must be start|end|handoff|ingest_handoff|status"
+    return "ERR: action must be start|end|switch|handoff|ingest_handoff|status"
 
 
 @mcp.tool()
@@ -655,10 +720,10 @@ def onboard(model_name: str = "assistant") -> str:
 
 @mcp.prompt()
 def handoff() -> str:
-    """Save progress and generate a handoff summary before switching AI models."""
+    """Save progress, optional structured checkpoint, and generate a next-model briefing in one call."""
     return (
-        "Call `strand_check_drift(action_type='git_audit')`, update completed tasks via "
-        "`strand_progress`, then call `strand_session(action='end', ...)` and `action='handoff'`."
+        "Call `strand_check_drift(action_type='git_audit')`, update tasks via `strand_progress`, "
+        "then run `strand_session(action='switch', model_name='<next-model>', checkpoint=...)`."
     )
 
 

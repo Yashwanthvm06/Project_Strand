@@ -225,13 +225,16 @@ class StrandStore:
 
     def write_sessions(self, data: dict) -> None:
         with self.locked():
-            self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, copy.deepcopy(data))
+            snap = copy.deepcopy(data)
+            self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, snap)
+            self.sync_markdown(sessions_data=snap)
 
     def update_sessions(self, mutator: Callable[[dict], Any]) -> Any:
         with self.locked():
             work = copy.deepcopy(self._read_unlocked(self.strand_dir / self.SESSIONS_FILE))
             res = mutator(work)
             self._write_unlocked(self.strand_dir / self.SESSIONS_FILE, work)
+            self.sync_markdown(sessions_data=work)
             return copy.deepcopy(res)
 
     # ── Drift Log ────────────────────────────────────────────────────
@@ -343,6 +346,18 @@ class StrandStore:
                 last = max(ended, key=lambda s: s.get("ended_at") or s.get("started_at") or "")
                 lines.extend(["", "## 🔄 Latest Session Handoff"])
                 lines.append(f"- **Last (`{last.get('model', 'unknown')}`):** {last.get('summary', '')}")
+                cp = last.get("checkpoint")
+                if isinstance(cp, dict) and cp:
+                    if cp.get("task"):
+                        lines.append(f"- **Checkpoint Task:** {cp['task']}")
+                    if cp.get("completed"):
+                        lines.append(f"- **Checkpoint Completed:** {'; '.join(cp['completed'][:6])}")
+                    if cp.get("remaining"):
+                        lines.append(f"- **Checkpoint Remaining:** {'; '.join(cp['remaining'][:6])}")
+                    ver = cp.get("verification") or {}
+                    if ver:
+                        v_str = ", ".join(f"{k}={v}" for k, v in ver.items())
+                        lines.append(f"- **Verification:** {v_str}")
                 if last.get("failed_attempts"):
                     lines.append(f"- **Failed (DO NOT REPEAT):** {'; '.join(last['failed_attempts'][:4])}")
                 if last.get("unresolved"):
